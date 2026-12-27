@@ -58,7 +58,11 @@
 //           carry thread=bg-review:<pid> and arrive AFTER the completion)
 //   done:  "Background review complete" / "Background memory/skill review failed"
 
-import { host, Tip, STATUSBAR_AREAS, TRANSCRIPT_DIRECTIVE_AREA } from '@hermes/plugin-sdk'
+import {
+  Button, Codicon, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
+  Popover, PopoverContent, PopoverTrigger, Tip, host,
+  PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, STATUSBAR_AREAS, TRANSCRIPT_DIRECTIVE_AREA,
+} from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { useSyncExternalStore, useState, useEffect, useRef, Fragment } from 'react'
 
@@ -680,13 +684,6 @@ function projectOf(target) {
   if (target.startsWith(NEW_PROJECT_PREFIX)) return { id: null, path: target.slice(NEW_PROJECT_PREFIX.length) }
   return { id: target.slice(PROJECT_TARGET_PREFIX.length) }
 }
-function projectTitle(c) {
-  const t = (c && c.target) || ''
-  if (modeOf(t) === 'bot') return (String(t).slice(BOT_TARGET_PREFIX.length).trim() || 'default') + " · Bot Chat"
-  const ref = projectOf(t)
-  if (ref && ref.id === null) return (c && c.targetTitle) || 'new project'
-  return (c && c.targetTitle) || t
-}
 // Path compare that ignores case, trailing separators, AND internal slash
 // direction (Windows treats C:/x and C:\x as the same dir), so "adopt the
 // project the user already made" matches a manually-created project even if
@@ -715,12 +712,6 @@ function modeOf(target) {
   if (target.startsWith(PROJECT_TARGET_PREFIX)) return 'project'
   if (target.startsWith(BOT_TARGET_PREFIX)) return 'bot'
   return 'session' // bare session key (the sidebar's row id IS the key)
-}
-// Per-card display helpers: a bot card's targetTitle is the PROFILE name, so
-// the chip reads "profile · Bot Chat" (via projectTitle below), never like a
-// plain session title.
-function modePrefixOf(target) {
-  return { project: '📁', bot: '🤖', session: '→', new: '＋' }[modeOf(target)] || '→'
 }
 // The target a card gets when none was chosen explicitly (e.g. an ::enqueue
 // chip with defaultMode='bot'). 'new' → 'new'; 'bot' → the DEFAULT profile's
@@ -1237,49 +1228,25 @@ function clearSkipped() { clearStatus('skipped') }
 // Deleting a card is a bit destructive, so × opens a small choice instead:
 // Skip it (→ Skipped tab), mark it done (→ Done tab), or delete it for real.
 function CardActionsMenu({ c }) {
-  const [open, setOpen] = useState(false)
-  const ref = useRef(null)
-  useEffect(() => {
-    if (!open) return
-    const onDoc = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false) }
-    document.addEventListener('mousedown', onDoc)
-    return () => document.removeEventListener('mousedown', onDoc)
-  }, [open])
-  const item = (label, fn, danger) => jsx('button', {
-    onClick: () => { setOpen(false); fn() },
-    style: {
-      display: 'block', width: '100%', textAlign: 'left',
-      border: 'none', background: 'transparent', cursor: 'pointer',
-      color: danger ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)',
-      fontSize: '0.65rem', padding: '3px 4px', borderRadius: '3px',
-    },
-    children: label,
-  })
-  return jsxs('div', {
-    ref,
-    style: { position: 'relative', display: 'flex', alignItems: 'center' },
+  const item = (label, onSelect) => jsx(DropdownMenuItem, { onSelect, children: label })
+  return jsxs(DropdownMenu, {
     children: [
-      jsx('button', {
-        title: 'Skip, mark done, or delete',
-        onClick: () => setOpen(!open),
-        style: { border: 'none', background: 'transparent', color: 'var(--ui-text-quaternary)', cursor: 'pointer', fontSize: '0.7rem', padding: '1px 3px', borderRadius: '3px' },
-        children: '×',
+      jsx(DropdownMenuTrigger, {
+        asChild: true,
+        children: jsx(Button, {
+          type: 'button', variant: 'ghost', size: 'icon-xs',
+          title: 'Card actions', 'aria-label': 'Card actions',
+          children: jsx(Codicon, { 'aria-hidden': true, name: 'ellipsis', size: 14 }),
+        }),
       }),
-      open
-        ? jsx('div', {
-            style: {
-              position: 'absolute', zIndex: 40, top: '100%', right: 0, marginTop: '2px',
-              background: 'var(--ui-background, var(--ui-panel, #1c1c1e))',
-              border: '1px solid var(--ui-stroke-secondary)', borderRadius: '6px',
-              boxShadow: '0 8px 24px rgba(0,0,0,0.35)', padding: '3px 4px', width: '128px',
-            },
-            children: [
-              item('↷ Skip', () => patchCard(c.id, { status: 'skipped', doneAt: Date.now(), ts: Date.now() })),
-              item('✓ Mark done', () => patchCard(c.id, { status: 'done', doneAt: Date.now(), ts: Date.now() })),
-              item('✕ Delete', () => removeCard(c.id), true),
-            ],
-          })
-        : null,
+      jsxs(DropdownMenuContent, {
+        align: 'end',
+        children: [
+          item('Skip', () => patchCard(c.id, { status: 'skipped', doneAt: Date.now(), ts: Date.now() })),
+          item('Mark done', () => patchCard(c.id, { status: 'done', doneAt: Date.now(), ts: Date.now() })),
+          item('Delete', () => removeCard(c.id)),
+        ],
+      }),
     ],
   })
 }
@@ -1444,14 +1411,119 @@ function teardownWired() {
 
 // ── UI ──────────────────────────────────────────────────────────────────────
 const STATUS_META = {
-  queued: { color: 'var(--ui-text-quaternary)', label: 'queued' },
-  launching: { color: 'var(--ui-text-secondary)', label: 'launching' },
-  running: { color: 'var(--ui-accent)', label: 'running' },
-  'review-wait': { color: 'var(--ui-accent)', label: 'review gate' },
-  done: { color: 'var(--ui-text-quaternary)', label: 'done' },
-  skipped: { color: 'var(--ui-text-quaternary)', label: 'skipped' },
-  failed: { color: 'var(--ui-text-secondary)', label: 'failed' },
+  queued: { color: 'var(--ui-text-tertiary)', label: 'Queued' },
+  launching: { color: 'var(--ui-text-secondary)', label: 'Launching' },
+  running: { color: 'var(--ui-accent)', label: 'Running' },
+  'review-wait': { color: 'var(--ui-accent)', label: 'Waiting for background review' },
+  done: { color: 'var(--ui-text-tertiary)', label: 'Done' },
+  skipped: { color: 'var(--ui-text-tertiary)', label: 'Skipped' },
+  failed: { color: 'var(--ui-text-secondary)', label: 'Failed' },
 }
+
+
+const QUEUE_PATH = '/prompt-queue'
+const QUEUE_STYLES = `
+  @keyframes pq-pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
+  @media (prefers-reduced-motion: reduce) {
+    .pq-board [style*="pq-pulse"] { animation: none !important }
+  }
+  .pq-board {
+    --pq-gutter: 8px;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    height: 100%;
+    font-family: inherit;
+  }
+  .pq-page {
+    --pq-gutter: clamp(8px, 3vw, 24px);
+    width: 100%;
+    max-width: 56rem;
+    margin-inline: auto;
+    padding-block: 8px;
+  }
+  .pq-board-header, .pq-board-tabs {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 6px var(--pq-gutter);
+  }
+  .pq-board-header { position: relative; border-bottom: 1px solid var(--ui-stroke-secondary) }
+  .pq-board:not(.pq-page) .pq-board-tabs > button { padding-inline: 4px }
+  .pq-page h1 {
+    margin: 0 auto 0 0;
+    color: var(--ui-text-primary);
+    font-size: 1.125rem;
+    font-weight: 600;
+  }
+  .pq-board-status { flex-basis: 100%; color: var(--ui-text-secondary); font-size: .75rem }
+  .pq-card-list {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    gap: 4px;
+    overflow: auto;
+    padding: 4px var(--pq-gutter) 8px;
+  }
+  .pq-card {
+    flex: none;
+    min-width: 0;
+    padding: 3px 6px;
+    border: 1px solid var(--ui-stroke-secondary);
+    border-radius: 6px;
+    color: var(--ui-text-primary);
+  }
+  .pq-card[data-active] {
+    border-color: color-mix(in srgb, var(--ui-accent) 54%, var(--ui-stroke-secondary));
+    background: color-mix(in srgb, var(--ui-accent) 6%, transparent);
+  }
+  .pq-card-line { display: flex; align-items: center; gap: 4px; min-width: 0 }
+  .pq-card-title { flex: 1; font-weight: 600; font-size: .75rem }
+  .pq-page .pq-card-title { font-size: .8125rem }
+  .pq-ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+  .pq-grip { cursor: grab; color: var(--ui-text-tertiary); font-size: .6875rem; user-select: none }
+  .pq-card .pq-destination {
+    display: inline-flex;
+    flex: 0 1 auto;
+    align-items: center;
+    justify-content: flex-start;
+    min-width: 0;
+    gap: 4px;
+    padding-inline: 3px;
+    font-size: .6875rem;
+    color: var(--ui-text-secondary);
+  }
+  .pq-destination > .codicon { flex: none }
+  .pq-card-status {
+    display: flex;
+    flex: none;
+    align-items: center;
+    min-width: 0;
+    max-width: 55%;
+    gap: 4px;
+    margin-left: auto;
+    font-size: .6875rem;
+    line-height: 20px;
+    font-variant-numeric: tabular-nums;
+  }
+  .pq-card-editor {
+    width: 100%;
+    margin-top: 4px;
+    border: 1px solid var(--ui-stroke-secondary);
+    border-radius: 4px;
+    padding: 4px;
+    color: var(--ui-text-secondary);
+    background: transparent;
+    font-size: .75rem;
+    resize: vertical;
+  }
+  .pq-card-error { color: var(--ui-text-secondary); font-size: .6875rem; overflow-wrap: anywhere }
+  .pq-composer-handle { cursor: ns-resize; touch-action: none; user-select: none }
+  .pq-composer { padding: 6px var(--pq-gutter) }
+`
 
 function StatusDot({ status }) {
   const meta = STATUS_META[status] || STATUS_META.queued
@@ -1473,6 +1545,7 @@ function StatusDot({ status }) {
 function SettingsMenu() {
   const s = useSettings()
   const [open, setOpen] = useState(false)
+  const trigger = useRef(null)
   useEffect(() => {
     if (!open) return
     // The button and the menu are SIBLINGS inside the (positioned) header
@@ -1480,7 +1553,7 @@ function SettingsMenu() {
     // attribute and treat any click outside as "close".
     const onDoc = (e) => {
       const el = e.target && e.target.closest ? e.target.closest('[data-pq-settings]') : null
-      if (!el) setOpen(false)
+      if (el?.parentElement !== trigger.current?.parentElement) setOpen(false)
     }
     document.addEventListener('mousedown', onDoc)
     return () => document.removeEventListener('mousedown', onDoc)
@@ -1497,12 +1570,12 @@ function SettingsMenu() {
   // width pushed the 250px menu leftward out of the app window.
   return jsxs(Fragment, {
     children: [
-      jsx('button', {
+      jsx(Button, {
+        ref: trigger, type: 'button', variant: 'ghost', size: 'icon-xs',
         'data-pq-settings': 'trigger',
-        title: 'Prompt Queue settings',
+        title: 'Prompt Queue settings', 'aria-label': 'Prompt Queue settings', 'aria-expanded': open,
         onClick: () => setOpen(!open),
-        style: { border: 'none', background: 'transparent', color: 'var(--ui-text-quaternary)', cursor: 'pointer', fontSize: '0.8rem', padding: '1px 3px', borderRadius: '3px' },
-        children: '⚙',
+        children: jsx(Codicon, { 'aria-hidden': true, name: 'settings-gear', size: 14 }),
       }),
       open
         ? jsx('div', {
@@ -1557,6 +1630,7 @@ function SettingsMenu() {
 function IngestMenu() {
   const s = useSettings()
   const [open, setOpen] = useState(false)
+  const trigger = useRef(null)
   const [dirInput, setDirInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState('') // '' | 'ok' | 'err' message line
@@ -1564,7 +1638,7 @@ function IngestMenu() {
     if (!open) return
     const onDoc = (e) => {
       const el = e.target && e.target.closest ? e.target.closest('[data-pq-ingest]') : null
-      if (!el) setOpen(false)
+      if (el?.parentElement !== trigger.current?.parentElement) setOpen(false)
     }
     document.addEventListener('mousedown', onDoc)
     return () => document.removeEventListener('mousedown', onDoc)
@@ -1614,21 +1688,21 @@ function IngestMenu() {
   })
   return jsxs(Fragment, {
     children: [
-      jsx('button', {
+      jsx(Button, {
+        ref: trigger, type: 'button', variant: 'ghost', size: 'icon-xs',
         'data-pq-ingest': 'trigger',
-        title: 'Ingest a folder of .md files as queue cards',
+        title: 'Import Markdown prompts', 'aria-label': 'Import Markdown prompts', 'aria-expanded': open,
         onClick: toggle,
-        style: { border: 'none', background: 'transparent', color: 'var(--ui-text-quaternary)', cursor: 'pointer', fontSize: '0.8rem', padding: '1px 3px', borderRadius: '3px' },
-        children: '📥',
+        children: jsx(Codicon, { 'aria-hidden': true, name: 'cloud-download', size: 14 }),
       }),
       open
         ? jsx('div', {
             'data-pq-ingest': 'menu',
             style: {
-              position: 'absolute', zIndex: 40, top: '100%', right: '26px', marginTop: '2px',
+              position: 'absolute', zIndex: 40, top: '100%', right: '6px', marginTop: '2px',
               background: 'var(--ui-background, var(--ui-panel, #1c1c1e))',
               border: '1px solid var(--ui-stroke-secondary)', borderRadius: '6px',
-              boxShadow: '0 8px 24px rgba(0,0,0,0.35)', padding: '6px', width: '270px',
+              boxShadow: '0 8px 24px rgba(0,0,0,0.35)', padding: '6px', width: '270px', maxWidth: 'calc(100% - 12px)',
             },
             children: [
               jsxs('div', {
@@ -1681,12 +1755,12 @@ function IngestMenu() {
 }
 
 // ── C1 UI: target picker ────────────────────────────────────────────────────
-// value undefined → trigger button ("🎯 target ▾"); value provided →
-// composer-style button showing the current choice. onSelect(value, title).
+// The composer uses anchored menus. In a card popover the same choices are
+// laid out inline so the scrollable queue cannot clip them.
 // Sections (Phase 2 modes): New session / Projects (existing + "New project…"
 // inline form) / Bots (profiles' canonical Bot Chat) / sessions (latest 10
 // with a reply) / manual session ID.
-function TargetPicker({ value, trigger, onSelect }) {
+function TargetPicker({ value, inline = false, onSelect }) {
   const [openA, setOpenA] = useState(false)   // row 1 — the destination KIND menu
   const [openB, setOpenB] = useState(false)   // row 2 — the concrete TARGET menu
   const [goUp, setGoUp] = useState(false)
@@ -1710,9 +1784,8 @@ function TargetPicker({ value, trigger, onSelect }) {
   const [activeKind, setActiveKind] = useState(() => modeOf(value))
   useEffect(() => { setActiveKind(modeOf(value)) }, [value])
   const committed = modeOf(value) === activeKind
-  const wide = !trigger
-
   const measureFlip = () => {
+    if (inline) return
     try {
       const r = boxRef.current && boxRef.current.getBoundingClientRect()
       if (r) setGoUp(r.bottom + 260 + 12 > (window.innerHeight || 768))
@@ -1768,23 +1841,26 @@ function TargetPicker({ value, trigger, onSelect }) {
   }
 
   const rowBtnStyle = (accent) => ({
-    display: 'flex', alignItems: 'center', gap: '5px', width: wide ? '100%' : 'auto', maxWidth: '100%',
+    display: 'flex', alignItems: 'center', gap: '5px', width: '100%',
     border: '1px solid ' + (accent ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)'), borderRadius: '5px',
     background: accent ? 'color-mix(in srgb, var(--ui-accent) 12%, transparent)' : 'transparent',
-    color: 'var(--ui-text-secondary)', fontSize: wide ? '0.6875rem' : '0.625rem',
-    padding: wide ? '4px 7px' : '3px 6px', cursor: 'pointer',
+    color: 'var(--ui-text-secondary)', fontSize: '0.6875rem',
+    padding: '4px 7px', cursor: 'pointer',
   })
   const midStyle = { flex: 1, textAlign: 'left', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }
   const caretStyle = { color: 'var(--ui-text-quaternary)', flexShrink: 0, fontSize: '0.55rem' }
-  const menuWrapStyle = (extra) => Object.assign({
-    position: 'absolute', zIndex: 30, left: 0,
-    ...(goUp ? { bottom: '100%', marginBottom: '2px' } : { top: '100%', marginTop: '2px' }),
+  const menuWrapStyle = (maxHeight) => ({
+    ...(inline ? { marginTop: '4px' } : {
+      position: 'absolute', zIndex: 30, left: 0, right: 0,
+      ...(goUp ? { bottom: '100%', marginBottom: '2px' } : { top: '100%', marginTop: '2px' }),
+    }),
     background: 'var(--ui-background, var(--ui-panel, #1c1c1e))',
     border: '1px solid var(--ui-stroke-secondary)', borderRadius: '6px',
-    boxShadow: '0 8px 24px rgba(0,0,0,0.35)', overflowY: 'auto',
-  }, wide ? { right: 0 } : {}, extra || {})
+    boxShadow: inline ? undefined : '0 8px 24px rgba(0,0,0,0.35)',
+    overflowY: 'auto', maxHeight,
+  })
 
-  const rowStyle = { padding: '5px 9px', fontSize: '0.7rem', cursor: 'pointer', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }
+  const rowStyle = { display: 'block', width: '100%', textAlign: 'left', padding: '5px 9px', fontSize: '0.7rem', cursor: 'pointer', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }
   const sectionLabel = '\u2014 '
   const hdrStyle = { padding: '4px 9px 2px', fontSize: '0.625rem', color: 'var(--ui-text-quaternary)', fontWeight: 600 }
   const noteStyle = { padding: '2px 9px 3px', fontSize: '0.65rem', color: 'var(--ui-text-quaternary)' }
@@ -1795,9 +1871,10 @@ function TargetPicker({ value, trigger, onSelect }) {
 
   // \u2014 Row-1 menu: the four destination kinds. \u2014
   const menuA = openA ? jsx('div', {
-    style: menuWrapStyle({ maxHeight: '240px', minWidth: wide ? undefined : '180px' }),
-    children: KINDS.map((kd) => jsxs('div', {
+    style: menuWrapStyle('240px'),
+    children: KINDS.map((kd) => jsxs('button', {
       key: kd.k,
+      type: 'button',
       onClick: () => {
         if (kd.k === 'new') { setActiveKind('new'); pick('new', null) }
         else { setActiveKind(kd.k); setOpenA(false); setOpenB(true) }
@@ -1812,16 +1889,16 @@ function TargetPicker({ value, trigger, onSelect }) {
   if (openB) {
     if (activeKind === 'project') {
       const submitNew = () => { if (projPath.trim()) pick(NEW_PROJECT_PREFIX + projPath.trim(), projName.trim()) }
-      menuB = jsx('div', { style: menuWrapStyle({ maxHeight: '320px', minWidth: wide ? undefined : '280px' }), children: [
+      menuB = jsx('div', { style: menuWrapStyle('320px'), children: [
         jsxs('div', { style: hdrStyle, children: [sectionLabel, 'Project', sectionLabel] }),
         projects.length === 0
           ? jsx('div', { style: noteStyle, children: 'No projects yet \u2014 add one below' })
-          : projects.map((p) => jsxs('div', {
-              key: p.id, title: p.path || p.name, onClick: () => pick(PROJECT_TARGET_PREFIX + p.id, p.name),
+          : projects.map((p) => jsxs('button', {
+              key: p.id, type: 'button', title: p.path || p.name, onClick: () => pick(PROJECT_TARGET_PREFIX + p.id, p.name),
               style: { ...rowStyle, color: projIs(p.id) ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontWeight: projIs(p.id) ? 600 : 400 },
               children: ['\u{1F4C1} ', p.name],
             })),
-        jsxs('div', { onClick: () => setNewProj(!newProj), style: rowStyle, children: [newProj ? '\u25BE ' : '+ ', 'New project\u2026'] }),
+        jsxs('button', { type: 'button', onClick: () => setNewProj(!newProj), style: rowStyle, children: [newProj ? '\u25BE ' : '+ ', 'New project\u2026'] }),
         newProj ? jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '4px 9px 6px' }, children: [
           jsx('input', { value: projName, onChange: (e) => setProjName(e.target.value), placeholder: 'Name (optional \u2014 defaults to the folder name)', style: { ...inputBase, width: '100%' } }),
           jsxs('div', { style: { display: 'flex', gap: '4px' }, children: [
@@ -1831,12 +1908,12 @@ function TargetPicker({ value, trigger, onSelect }) {
         ] }) : null,
       ] })
     } else if (activeKind === 'bot') {
-      menuB = jsx('div', { style: menuWrapStyle({ maxHeight: '300px', minWidth: wide ? undefined : '240px' }), children: [
+      menuB = jsx('div', { style: menuWrapStyle('300px'), children: [
         jsxs('div', { style: hdrStyle, children: [sectionLabel, 'Bot (profile Bot Chat)', sectionLabel] }),
         profiles.length === 0
           ? jsx('div', { style: noteStyle, children: 'No profiles on this backend' })
-          : profiles.map((pr) => jsxs('div', {
-              key: pr.name,
+          : profiles.map((pr) => jsxs('button', {
+              key: pr.name, type: 'button',
               title: [pr.description, pr.model ? 'model: ' + pr.model : null, 'Runs into this profile\u2019s hidden \u201CBot Chat\u201D (created on first use if missing)'].filter(Boolean).join(' \u00B7 '),
               onClick: () => pick(BOT_TARGET_PREFIX + pr.name, pr.name),
               style: { ...rowStyle, color: botIs(pr.name) ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontWeight: botIs(pr.name) ? 600 : 400 },
@@ -1845,12 +1922,12 @@ function TargetPicker({ value, trigger, onSelect }) {
         jsx('div', { style: noteStyle, children: 'The prompt lands in the profile\u2019s one forever \u201CBot Chat\u201D \u2014 created on first use if missing.' }),
       ] })
     } else if (activeKind === 'session') {
-      menuB = jsx('div', { style: menuWrapStyle({ maxHeight: '320px', minWidth: wide ? undefined : '260px' }), children: [
+      menuB = jsx('div', { style: menuWrapStyle('320px'), children: [
         jsxs('div', { style: hdrStyle, children: [sectionLabel, 'Session', sectionLabel] }),
         sessions.length === 0
           ? jsx('div', { style: noteStyle, children: 'No sessions with a reply yet' })
-          : sessions.map((s) => jsxs('div', {
-              key: s.id, title: s.id, onClick: () => pick(s.id, s.title),
+          : sessions.map((s) => jsxs('button', {
+              key: s.id, type: 'button', title: s.id, onClick: () => pick(s.id, s.title),
               style: { ...rowStyle, color: committed && value === s.id ? 'var(--ui-accent)' : 'var(--ui-text-secondary)', fontWeight: committed && value === s.id ? 600 : 400 },
               children: [s.title],
             })),
@@ -1869,11 +1946,11 @@ function TargetPicker({ value, trigger, onSelect }) {
 
   return jsxs('div', {
     ref: boxRef,
-    style: { position: 'relative', flex: trigger ? 'none' : 1, display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 },
+    style: { position: 'relative', display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 },
     children: [
       // Row 1 \u2014 the destination kind.
       jsxs('div', { style: { position: 'relative' }, children: [
-        jsxs('button', { type: 'button', onClick: toggleA, style: rowBtnStyle(openA), children: [
+        jsxs('button', { type: 'button', onClick: toggleA, 'aria-expanded': openA, style: rowBtnStyle(openA), children: [
           jsx('span', { style: midStyle, children: aMeta.icon + ' ' + aMeta.label }),
           jsx('span', { style: caretStyle, children: openA ? '\u25B4' : '\u25BE' }),
         ] }),
@@ -1881,7 +1958,7 @@ function TargetPicker({ value, trigger, onSelect }) {
       ] }),
       // Row 2 \u2014 the concrete target for that kind (fixed note for new sessions).
       jsxs('div', { style: { position: 'relative' }, children: [
-        jsxs('button', { type: 'button', onClick: toggleB, disabled: activeKind === 'new', style: rowBtnStyle(openB), children: [
+        jsxs('button', { type: 'button', onClick: toggleB, disabled: activeKind === 'new', 'aria-expanded': openB, style: rowBtnStyle(openB), children: [
           jsx('span', { style: Object.assign({}, midStyle, row2.warn ? { color: 'var(--ui-text-quaternary)' } : {}), children: row2Icon + row2.text }),
           activeKind !== 'new' ? jsx('span', { style: caretStyle, children: openB ? '\u25B4' : '\u25BE' }) : null,
         ] }),
@@ -1891,149 +1968,139 @@ function TargetPicker({ value, trigger, onSelect }) {
   })
 }
 
-function CardRow({ c, onDragStart, onDropOn }) {
-  const [editing, setEditing] = useState(false)
-  const [draft, setDraft] = useState('')
-  const meta = STATUS_META[c.status] || STATUS_META.queued
-  const live = c.status === 'running' || c.status === 'launching' || c.status === 'review-wait'
-  const queuedInTarget = c.queuedBehind && (c.status === 'running' || c.status === 'launching')
-  const holding = c.holdingReview && c.status === 'review-wait'
-  const elapsed = (c.status === 'running' || c.status === 'review-wait' || c.status === 'launching') ? Date.now() - (c.ts || Date.now()) : null
-  return jsxs('div', {
-    draggable: !live,
-    onDragStart: (e) => onDragStart(e, c.id),
-    onDragOver: (e) => e.preventDefault(),
-    onDrop: (e) => { e.preventDefault(); onDropOn(c.id) },
-    style: {
-      display: 'flex', alignItems: 'flex-start', gap: '6px',
-      padding: '5px 6px', borderRadius: '6px',
-      background: live ? 'color-mix(in srgb, var(--ui-accent) 7%, transparent)' : 'transparent',
-      border: '1px solid ' + (live ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)'),
-      opacity: c.status === 'done' ? 0.55 : 1,
-    },
+function cardDestination(c) {
+  switch (modeOf(c.target)) {
+    case 'project': {
+      const project = projectOf(c.target)
+      return {
+        icon: 'folder',
+        label: 'Project · ' + (c.targetTitle || project.path || projectCache.list.find((p) => p.id === project.id)?.name || project.id),
+      }
+    }
+    case 'bot':
+      return { icon: 'hubot', label: 'Agent chat · ' + (c.target.slice(BOT_TARGET_PREFIX.length).trim() || 'default') }
+    case 'session':
+      return { icon: 'comment', label: 'Existing session · ' + (c.targetTitle || c.target) }
+    default:
+      return { icon: 'add', label: 'New session' }
+  }
+}
+
+function CardDestination({ c, editable }) {
+  const [open, setOpen] = useState(false)
+  const { icon, label } = cardDestination(c)
+  const summary = [
+    jsx(Codicon, { 'aria-hidden': true, name: icon, size: 12 }),
+    jsx('span', { className: 'pq-ellipsis', children: label }),
+  ]
+  if (!editable) return jsxs('span', { className: 'pq-destination', title: label, children: summary })
+
+  return jsxs(Popover, {
+    open,
+    onOpenChange: setOpen,
     children: [
-      jsx('span', {
-        style: { cursor: live ? 'default' : 'grab', color: 'var(--ui-text-quaternary)', fontSize: '0.625rem', lineHeight: '1.5rem', userSelect: 'none' },
-        children: '⋮⋮',
+      jsx(PopoverTrigger, {
+        asChild: true,
+        children: jsxs(Button, {
+          type: 'button', variant: 'ghost', size: 'xs', className: 'pq-destination',
+          title: label, 'aria-label': 'Change destination: ' + label,
+          children: [...summary, jsx(Codicon, { 'aria-hidden': true, name: 'chevron-down', size: 12 })],
+        }),
       }),
-      jsx(StatusDot, { status: c.status }),
-      jsxs('div', {
-        style: { flex: 1, minWidth: 0, fontSize: '0.75rem', lineHeight: '1.35', color: 'var(--ui-text-secondary)' },
-        children: [
-          jsxs('div', {
-            style: { display: 'flex', alignItems: 'baseline', gap: '6px' },
-            children: [
-              jsx('span', {
-                style: { fontWeight: 600, color: 'var(--ui-text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 1 },
-                children: c.title,
-              }),
-              jsx('span', {
-                style: { fontSize: '0.625rem', color: meta.color, whiteSpace: 'nowrap', flexShrink: 0 },
-                children: (queuedInTarget ? '⏳ queued in target' : holding ? '⏸ holding — review verification unavailable' : meta.label) + (elapsed != null ? ` · ${ago(elapsed)}` : ''),
-              }),
-            ],
-          }),
-          !live
-            ? jsxs('div', {
-                style: { display: 'flex', alignItems: 'center', gap: '5px', marginTop: '3px' },
-                children: [
-                  jsx(TargetPicker, {
-                    value: c.target,
-                    trigger: '🎯 target ▾',
-                    onSelect: (v, t) => patchCard(c.id, {
-                      target: v, targetTitle: t || null,
-                      projectName: (v || '').startsWith(NEW_PROJECT_PREFIX) ? (t || null) : null,
-                    }),
-                  }),
-                  c.target && c.target !== 'new'
-                    ? jsxs(Tip, {
-                        label: modeOf(c.target) === 'project'
-                          ? `Runs in a fresh session under project: ${projectTitle(c)}`
-                          : modeOf(c.target) === 'bot'
-                            ? `Runs into the profile's one "Bot Chat": ${String(c.target).slice(BOT_TARGET_PREFIX.length).trim() || 'default'}`
-                            : `Follow-up into: ${c.targetTitle || c.target}`,
-                        children: jsx('span', {
-                          style: {
-                            fontSize: '0.625rem', color: 'var(--ui-text-quaternary)',
-                            whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-                            maxWidth: '110px', flexShrink: 1,
-                          },
-                          children: `${modePrefixOf(c.target)} ${projectTitle(c)}`,
-                        }),
-                      })
-                    : null,
-                ],
-              })
-            : null,
-          editing
-            ? jsx('textarea', {
-                value: draft,
-                autoFocus: true,
-                onChange: (e) => setDraft(e.target.value),
-                onBlur: () => {
-                  const t = draft.trim()
-                  if (t && t !== c.text) patchCard(c.id, { text: t, title: sanitizeTitle(t) })
-                  setEditing(false)
-                },
-                rows: 2,
-                style: { width: '100%', fontSize: '0.7rem', marginTop: '3px', background: 'transparent', color: 'var(--ui-text-secondary)', border: '1px solid var(--ui-stroke-secondary)', borderRadius: '4px', resize: 'vertical' },
-              })
-            : c.status === 'failed'
-              ? jsx('div', {
-                  style: { fontSize: '0.65rem', color: 'var(--ui-text-secondary)', marginTop: '2px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
-                  children: c.err || 'unknown error',
-                })
-              : jsx('div', {
-                  style: { fontSize: '0.65rem', color: 'var(--ui-text-quaternary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: '1px' },
-                  children: c.text,
-                }),
-        ],
-      }),
-      jsxs('div', {
-        style: { display: 'flex', gap: '2px', flexShrink: 0, height: '1.5rem', alignItems: 'center' },
-        children: [
-          c.stored && !live
-            ? jsx('button', {
-                title: 'Open session',
-                onClick: () => openCardSession(c),
-                style: { border: 'none', background: 'transparent', color: 'var(--ui-text-quaternary)', cursor: 'pointer', fontSize: '0.7rem', padding: '1px 3px', borderRadius: '3px' },
-                children: '↗',
-              })
-            : null,
-          !live && !editing
-            ? jsx('button', {
-                title: 'Edit',
-                onClick: () => { setDraft(c.text); setEditing(true) },
-                style: { border: 'none', background: 'transparent', color: 'var(--ui-text-quaternary)', cursor: 'pointer', fontSize: '0.7rem', padding: '1px 3px', borderRadius: '3px' },
-                children: '✎',
-              })
-            : null,
-          c.status === 'review-wait'
-            ? jsx('button', {
-                title: 'Force done — the turn already completed; the review gate is stuck (lost timer / unverified review). Safe to release.',
-                onClick: () => forceDoneCard(c.id),
-                style: { border: 'none', background: 'transparent', color: 'var(--ui-accent)', cursor: 'pointer', fontSize: '0.7rem', padding: '1px 3px', borderRadius: '3px' },
-                children: '✓⏩',
-              })
-            : null,
-          c.status === 'failed'
-            ? jsx('button', {
-                title: 'Retry',
-                onClick: () => retryCard(c.id),
-                style: { border: 'none', background: 'transparent', color: 'var(--ui-accent)', cursor: 'pointer', fontSize: '0.7rem', padding: '1px 3px', borderRadius: '3px' },
-                children: '↻',
-              })
-            : null,
-          !live
-            ? jsx(CardActionsMenu, { c })
-            : null,
-        ],
+      jsx(PopoverContent, {
+        align: 'start', 'aria-label': 'Change destination',
+        style: { maxWidth: 'calc(100vw - 24px)', maxHeight: 'var(--radix-popover-content-available-height)', overflowY: 'auto' },
+        children: jsx(TargetPicker, {
+          inline: true, value: c.target,
+          onSelect: (v, t) => {
+            patchCard(c.id, {
+              target: v, targetTitle: t || null,
+              projectName: (v || '').startsWith(NEW_PROJECT_PREFIX) ? (t || null) : null,
+            })
+            setOpen(false)
+          },
+        }),
       }),
     ],
   })
 }
 
-function Board() {
+function CardRow({ c, now, reorderable, onDragStart, onDropOn }) {
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const meta = STATUS_META[c.status] || STATUS_META.queued
+  const live = ['launching', 'running', 'review-wait'].includes(c.status)
+  const canDrag = reorderable && !live
+  let status = meta.label
+  if (c.status === 'review-wait') {
+    status = c.holdingReview ? 'Review verification unavailable' : 'Waiting for background review'
+  } else if (c.queuedBehind && live) {
+    status = 'Queued in target'
+  }
+  if (live) status += ` · ${ago(Math.max(0, now - (c.ts || now)))}`
+  const action = (label, icon, onClick, title = label) => jsx(Button, {
+    type: 'button', variant: 'ghost', size: 'icon-xs', title, 'aria-label': label, onClick,
+    children: jsx(Codicon, { 'aria-hidden': true, name: icon, size: 14 }),
+  })
+
+  return jsxs('article', {
+    className: 'pq-card',
+    'data-active': live || undefined,
+    'aria-label': c.title,
+    draggable: canDrag,
+    onDragStart: canDrag ? (e) => onDragStart(e, c.id) : undefined,
+    onDragOver: reorderable ? (e) => e.preventDefault() : undefined,
+    onDrop: reorderable ? (e) => { e.preventDefault(); onDropOn(c.id) } : undefined,
+    children: [
+      jsxs('div', {
+        className: 'pq-card-line',
+        children: [
+          canDrag ? jsx('span', { className: 'pq-grip', 'aria-hidden': true, children: '⋮⋮' }) : null,
+          jsx('span', { className: 'pq-card-title pq-ellipsis', title: c.text, children: c.title }),
+          c.stored && !live ? action('Open session', 'link-external', () => openCardSession(c)) : null,
+          !live && !editing ? action('Edit prompt', 'edit', () => { setDraft(c.text); setEditing(true) }) : null,
+          c.status === 'review-wait'
+            ? action('Force done', 'check', () => forceDoneCard(c.id), 'Force done when the turn has finished and the review gate is stuck')
+            : null,
+          c.status === 'failed' ? action('Retry', 'refresh', () => retryCard(c.id)) : null,
+          !live ? jsx(CardActionsMenu, { c }) : null,
+        ],
+      }),
+      jsxs('div', {
+        className: 'pq-card-line',
+        children: [
+          jsx(CardDestination, { c, editable: !live }),
+          jsxs('span', {
+            className: 'pq-card-status', style: { color: meta.color },
+            children: [
+              jsx(StatusDot, { status: c.status }),
+              jsx('span', { className: 'pq-ellipsis', title: status, children: status }),
+            ],
+          }),
+        ],
+      }),
+      editing
+        ? jsx('textarea', {
+            value: draft,
+            'aria-label': 'Edit prompt',
+            autoFocus: true,
+            onChange: (e) => setDraft(e.target.value),
+            onBlur: () => {
+              const t = draft.trim()
+              if (t && t !== c.text) patchCard(c.id, { text: t, title: sanitizeTitle(t) })
+              setEditing(false)
+            },
+            rows: 2,
+            className: 'pq-card-editor',
+          })
+        : c.status === 'failed'
+          ? jsx('div', { className: 'pq-card-error', children: c.err || 'Unknown error' })
+          : null,
+    ],
+  })
+}
+
+function Board({ page = false }) {
   const q = useQueue()
   const s = useSettings()
   const [draft, setDraft] = useState('')
@@ -2052,15 +2119,15 @@ function Board() {
     if (draftTarget === (prev === 'bot' ? BOT_TARGET_PREFIX + 'default' : 'new')) setDraftTarget(defaultTarget())
   }, [s.defaultMode]) // eslint-disable-line react-hooks/exhaustive-deps
   const dragId = useRef(null)
+  const composerInput = useRef(null)
   const [now, setNow] = useState(Date.now())
   useEffect(() => {
     const t = setInterval(() => { setNow(Date.now()); sweepOrphanedReviewWaits() }, 1000)
     return () => clearInterval(t)
   }, [])
 
-  // Composer (drop-down + text box + Add) is user-resizable: a drag
-// handle above it grows/shrinks it; the card list absorbs the change.
-  const [composerH, setComposerH] = useState(96)
+  // The card list absorbs changes to the composer height.
+  const [composerH, setComposerH] = useState(page ? 128 : 96)
   const composerDrag = useRef(null)
 
   // Tabs keep the queue clean: done/failed cards live on their own tabs.
@@ -2074,48 +2141,44 @@ function Board() {
   }
 
   const counts = {
-    queued: q.cards.filter((c) => c.status !== 'done' && c.status !== 'failed' && c.status !== 'skipped').length,
-    done: q.cards.filter((c) => c.status === 'done').length,
-    skipped: q.cards.filter((c) => c.status === 'skipped').length,
-    failed: q.cards.filter((c) => c.status === 'failed').length,
+    queued: tabCards.queue.length, done: tabCards.done.length,
+    skipped: tabCards.skipped.length, failed: tabCards.failed.length,
   }
   const submit = () => {
     addCard(draft, draftTarget, draftTargetTitle)
     setDraft('')
   }
 
-  return jsxs('div', {
-    style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: '140px', fontFamily: 'inherit' },
+  const status = q.playing && q.modelBusy
+    ? (q.modelBusyReason === 'compaction' ? 'Waiting for compaction' : 'Waiting for model')
+    : q.resumeHint ? 'Queue restored. Press Start queue to resume.' : ''
+
+  return jsxs('section', {
+    className: page ? 'pq-board pq-page' : 'pq-board',
+    'aria-label': page ? 'Prompt Queue page' : 'Prompt Queue pane',
     children: [
       jsxs('div', {
-        style: { position: 'relative', display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 8px', borderBottom: '1px solid var(--ui-stroke-secondary)' },
+        className: 'pq-board-header',
         children: [
-          jsx('button', {
-            title: q.playing ? 'Pause queue' : 'Play queue — the next queued card starts a new session',
-            onClick: () => (q.playing ? pause() : play()),
-            style: {
-              border: '1px solid ' + (q.playing ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)'),
-              background: q.playing ? 'color-mix(in srgb, var(--ui-accent) 12%, transparent)' : 'transparent',
-              color: q.playing ? 'var(--ui-accent)' : 'var(--ui-text-secondary)',
-              borderRadius: '6px', cursor: 'pointer', padding: '2px 10px', fontSize: '0.7rem', fontWeight: 600,
-            },
-            children: q.playing ? '❚❚ Pause' : '▶ Play',
+          page ? jsx('h1', { children: 'Prompt Queue' }) : null,
+          page ? jsx(Button, {
+            type: 'button', variant: 'outline', size: 'sm',
+            onClick: () => { setTab('queue'); composerInput.current?.focus() },
+            children: 'Add prompt',
+          }) : null,
+          jsx(Button, {
+            type: 'button', variant: q.playing ? 'outline' : 'default', size: page ? 'sm' : 'xs',
+            onClick: q.playing ? pause : play,
+            children: q.playing ? 'Pause queue' : 'Start queue',
           }),
           jsx(IngestMenu, {}),
           jsx(SettingsMenu, {}),
-          jsx('span', {
-            style: { fontSize: '0.65rem', color: (q.playing && q.modelBusy) || q.resumeHint ? 'var(--ui-accent)' : 'var(--ui-text-quaternary)', marginLeft: 'auto' },
-            children: q.playing && q.modelBusy
-              ? (q.modelBusyReason === 'compaction' ? '⏳ waiting for compaction…' : '⏳ waiting for model…')
-              : q.resumeHint
-                ? '⏸ restored after reload — press Play to resume'
-                : `${counts.queued} queued · ${counts.done} done${counts.failed ? ` · ${counts.failed} failed` : ''}`,
-          }),
+          status ? jsx('span', { className: 'pq-board-status', role: 'status', children: status }) : null,
         ],
       }),
       // Tab row: Queue / Done / Failed — the queue stays clean.
       jsxs('div', {
-        style: { display: 'flex', alignItems: 'center', gap: '4px', padding: '3px 8px 0', flexShrink: 0 },
+        className: 'pq-board-tabs',
         children: [
           [
             ['queue', `Queue · ${counts.queued}`],
@@ -2123,16 +2186,11 @@ function Board() {
             ['skipped', `Skipped · ${counts.skipped}`],
             ['failed', `Failed · ${counts.failed}`],
           ].map(([k, label]) =>
-            jsx('button', {
+            jsx(Button, {
               key: k,
+              type: 'button', variant: tab === k ? 'secondary' : 'ghost', size: page ? 'sm' : 'xs',
+              'aria-pressed': tab === k,
               onClick: () => setTab(k),
-              style: {
-                border: 'none', background: 'transparent', cursor: 'pointer',
-                fontSize: '0.65rem', padding: '3px 7px', borderRadius: '4px',
-                color: tab === k ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)',
-                background: tab === k ? 'color-mix(in srgb, var(--ui-accent) 10%, transparent)' : 'transparent',
-                fontWeight: tab === k ? 600 : 400,
-              },
               children: label,
             }),
           ),
@@ -2157,31 +2215,31 @@ function Board() {
         ],
       }),
       jsx('div', {
-        style: { flex: 1, overflowY: 'auto', padding: '6px', display: 'flex', flexDirection: 'column', gap: '5px' },
+        className: 'pq-card-list',
         children: tabCards[tab].length === 0
           ? jsx('div', {
               style: { fontSize: '0.7rem', color: 'var(--ui-text-quaternary)', padding: '12px 6px', textAlign: 'center' },
               children:
                 tab === 'queue'
-                  ? 'Empty. Add a prompt below — each one runs in its own new session, visible in the sidebar.'
+                  ? 'Add a prompt to queue it for the destination you choose.'
                   : tab === 'done'
                     ? 'No done cards yet.'
                     : tab === 'skipped'
-                      ? 'No skipped cards yet. The × on a card can skip it (or mark it done) instead of deleting.'
+                      ? 'No skipped cards yet.'
                       : 'No failed cards yet.',
             })
           : tabCards[tab].map((c) =>
               jsx(CardRow, {
                 key: c.id,
                 c,
+                now,
+                reorderable: tab === 'queue',
                 onDragStart: (e, id) => {
-                  if (tab !== 'queue') return
                   dragId.current = id
                   e.dataTransfer.effectAllowed = 'move'
                   try { e.dataTransfer.setData('text/plain', id) } catch { /* some runtimes */ }
                 },
                 onDropOn: (targetId) => {
-                  if (tab !== 'queue') return
                   const from = dragId.current
                   dragId.current = null
                   if (from && from !== targetId) reorderCard(from, targetId)
@@ -2213,7 +2271,8 @@ function Board() {
         style: { height: '6px', flexShrink: 0, borderBottom: '1px solid var(--ui-stroke-secondary)', background: 'var(--ui-stroke-secondary)', opacity: 0.5 },
       }),
       jsxs('div', {
-        style: { display: 'flex', flexDirection: 'column', gap: '5px', padding: '6px 8px', flexShrink: 0, minHeight: '90px', height: composerH },
+        className: 'pq-composer',
+        style: { display: 'flex', flexDirection: 'column', gap: '5px', flexShrink: 0, minHeight: '90px', height: composerH },
         children: [
           // Non-growing wrapper: TargetPicker is two compact rows (kind +
           // concrete target) at natural height — inside the fixed-height
@@ -2230,6 +2289,8 @@ function Board() {
             style: { display: 'flex', gap: '5px', alignItems: 'stretch', flex: 1, minHeight: '24px' },
             children: [
               jsx('textarea', {
+                ref: composerInput,
+                'aria-label': 'Prompt to queue',
                 placeholder: 'Add a prompt…',
                 value: draft,
                 onChange: (e) => setDraft(e.target.value),
@@ -2244,21 +2305,17 @@ function Board() {
                   borderRadius: '5px', padding: '4px 6px',
                 },
               }),
-              jsx('button', {
-                onClick: submit,
+              jsx(Button, {
+                type: 'button', size: page ? 'sm' : 'xs', onClick: submit,
                 disabled: !draft.trim(),
-                style: {
-                  border: '1px solid var(--ui-stroke-secondary)', background: 'transparent',
-                  color: draft.trim() ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)',
-                  borderRadius: '5px', cursor: draft.trim() ? 'pointer' : 'default',
-                  fontSize: '0.7rem', padding: '4px 8px', alignSelf: 'flex-start',
-                },
-                children: '+ Add',
+                style: { alignSelf: 'flex-start' },
+                children: 'Add to queue',
               }),
             ],
           }),
         ],
-      }),    ],
+      }),
+    ],
   })
 }
 
@@ -2278,7 +2335,7 @@ function Chip() {
   } else if (restored) {
     // A reload re-imported the module while work was pending. Distinct from
     // "paused" on purpose — this one happened TO the user, not by their click.
-    label = `queue restored · ${queued + active} pending — press Play`
+    label = `queue restored · ${queued + active} pending`
     color = 'var(--ui-accent)'
   } else if (queued) {
     label = `queue paused · ${queued} waiting`
@@ -2293,12 +2350,12 @@ function Chip() {
         ? 'Context compression is holding the model slot (a session is summarizing its own middle — ~4–8 min on this box). The queue holds the next prompt until it commits — plus any background review.'
         : 'A session is still using the model (your follow-ups, other surfaces, or a card\'s sub-agents). The queue holds the next prompt until it — and any background review — is fully done.')
       : q.playing
-        ? 'Prompt queue is draining: each card becomes a new session, strictly one at a time, gated on every session finishing + background-review completion.'
+        ? 'Prompt Queue is running one prompt at a time in its chosen destination.'
         : restored
-          ? 'The app (or the plugin) reloaded while the queue had pending work — Play state never survives a reload by design. Press Play on the board (bottom-left) to resume; in-flight cards were re-attached or re-queued (see their card notes).'
+          ? 'The queue reloaded with pending work. Open Prompt Queue and press Start queue to resume.'
           : queued
-            ? 'Prompt queue is paused. Press Play on the board (bottom-left) to resume.'
-            : 'Prompt queue: add prompts on the board (bottom-left). Play drains them one by one into new sessions.',
+            ? 'Prompt Queue is paused. Open Prompt Queue and press Start queue to resume.'
+            : 'Open Prompt Queue to add prompts and choose where they run.',
     children: jsxs('span', {
       style: { display: 'inline-flex', alignItems: 'center', gap: '5px', height: '100%', padding: '0 6px', fontSize: '0.6875rem', color, whiteSpace: 'nowrap' },
       children: [
@@ -2378,9 +2435,7 @@ export default {
     let styleEl = null
     try {
       styleEl = document.createElement('style')
-      styleEl.textContent =
-        '@keyframes pq-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } } ' +
-        '.pq-composer-handle { cursor: ns-resize; touch-action: none; user-select: none; }'
+      styleEl.textContent = QUEUE_STYLES
       document.head.appendChild(styleEl)
     } catch { /* no DOM — skip */ }
 
@@ -2395,6 +2450,22 @@ export default {
         dock: { pane: 'sessions', pos: 'bottom' },
       },
       render: () => jsx(Board, {}),
+    })
+    ctx.register({
+      id: 'page', area: ROUTES_AREA, title: 'Prompt Queue',
+      data: { path: QUEUE_PATH },
+      render: () => jsx(Board, { page: true }),
+    })
+    ctx.register({
+      id: 'navigation', area: SIDEBAR_NAV_AREA,
+      data: { path: QUEUE_PATH, label: 'Prompt Queue', codicon: 'list-ordered' },
+    })
+    ctx.register({
+      id: 'open-page', area: PALETTE_AREA,
+      data: {
+        id: 'prompt-queue.open', label: 'Open Prompt Queue', keywords: ['prompt', 'queue'],
+        run: () => host.navigate(QUEUE_PATH),
+      },
     })
     ctx.register({
       id: 'chip',

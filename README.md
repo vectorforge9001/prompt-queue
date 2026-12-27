@@ -1,11 +1,11 @@
 # Prompt Queue — Hermes Desktop plugin
 
-![Prompt Queue pane](docs/screenshots/prompt-queue.png)
+![Prompt Queue page and docked pane in the redesigned Hermes workspace](docs/screenshots/prompt-queue.png)
 
 Kanban-style prompt queue for the [Hermes desktop app](https://hermes-agent.nousresearch.com/docs).
 Each card is a prompt **plus a target mode** — a fresh session (default), an
 existing session, a desktop project, or a profile's canonical Bot Chat. Press
-**▶ Play** and the queue drains strictly top-down: each card runs its prompt
+**Start queue** and the queue drains strictly top-down: each card runs its prompt
 in its target, waits for the turn to finish, waits for any
 **background self-improvement review** to fully complete (strict gate), then
 fires the next card. Fresh-session cards get a real visible sidebar session
@@ -25,7 +25,7 @@ server, and firing two at once means they race (or steer each other) instead
 of just waiting.
 
 Prompt Queue is designed around exactly that constraint. You queue prompts as
-cards; **▶ Play** releases them one at a time, and each one is only sent once
+cards. **Start queue** releases them one at a time, and each one is only sent once
 the model slot is **provably free** — no session working, any background
 review fully complete, and context compaction committed. Your queued work
 lines up *behind* the model's own maintenance tasks instead of racing them.
@@ -35,21 +35,21 @@ gating — though batching prompts one-at-a-time is still handy.)
 
 ## What it adds
 
-- **Pane** — docked below the session list (bottom-left of the default layout);
-  drag it anywhere.
-- **Cards** — add (textarea, Ctrl/⌘+Enter or **+ Add**), edit (✎), reorder
-  (drag ⋮⋮), retry failed (↻), open the card's session (↗). The **×** on a
-  card opens a small menu: **↷ Skip** (moves it to the Skipped tab),
-  **✓ Mark done** (→ Done), or **✕ Delete** (removes it) — so an accidental ×
-  no longer loses a prompt.
+- **Page** — select **Prompt Queue** in the navigation rail or classic sidebar,
+  or search for **Open Prompt Queue** with Ctrl/⌘+K.
+- **Pane** — docked below the session list in the default layout. Drag it
+  anywhere. The page and pane show the same queue.
+- **Cards** — add with **Add to queue** or Ctrl/⌘+Enter. Edit, drag to reorder,
+  retry failed cards, or open a card's session. **Card actions** lets you
+  **Skip**, **Mark done**, or **Delete** a card.
 - **Queue / Done / Skipped / Failed tabs** — finished cards move off the
   Queue tab so it stays clean (live counts in the labels); Done and Skipped
   have a **✕ clear** button; only the Queue tab is drag-reorderable.
 - **Strict review gate** — no new prompt is fired while a background
   memory/skill review is still running (detection: `review.summary` event +
   `thread=bg-review` log markers, 30 s spawn grace, 20 s poll, **fail-closed
-  on log errors**: the queue holds with a visible `⏸ holding — review
-  verification unavailable` state and retries until absence is confirmed;
+  on log errors**: the queue holds with a visible **Review verification
+  unavailable** state and retries until absence is confirmed;
   fail-open is an explicit opt-in in the gear). Orphaned spawn markers (the
   gateway died mid-review → no terminal line ever) release the lane after
   3 h instead of failing the card.
@@ -79,7 +79,7 @@ gating — though batching prompts one-at-a-time is still handy.)
   (profile-scoped for bots) and are **never closed** by the plugin (the idle
   reaper frees their slot, as with any session you use); new- and project-mode
   sessions are one-shots, closed after their turn. Set at add time or per-card
-  (`🎯 target ▾`); a queued card can be repointed before it fires. The gear's
+  (click the destination line); a queued card can be repointed before it fires. The gear's
   **Default mode** (New session / Bot Chat) sets the target for cards added
   without an explicit pick (the `::enqueue` chip) and the composer's starting
   point — every card can still be re-pointed afterwards.
@@ -87,6 +87,8 @@ gating — though batching prompts one-at-a-time is still handy.)
   (＋ New session / 📁 Project / 🤖 Bot / ↩ Session), row 2 picks the
   concrete target within it. An uncommitted pick never changes the card's
   live target, so a card can't be left pointed at nothing.
+- **Compact cards** show the destination and run status at a glance. Select a
+  card's destination to open the same two-step picker used by the composer.
 - **Markdown ingest (📥)** — point the pane header's 📥 menu at a folder of
   `.md` files (persisted; default `%USERPROFILE%\.hermes\prompt-queue`) and
   **⬇ Ingest → queue** turns each `## …` heading and `- [ ]` checkbox into a

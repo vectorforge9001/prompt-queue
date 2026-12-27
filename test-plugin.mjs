@@ -35,6 +35,7 @@ let sessionRows = [] // fake session.list rows
 
 const eventHandlers = new Map()
 const host = {
+  navigate: (path) => { navigatedTo = path },
   logs: async ({ search }) => ({
     lines:
       search === 'bg-review' ? reviewLines
@@ -51,6 +52,7 @@ const host = {
   },
   state: { busyBySession: { get: () => ({}) } },
 }
+let navigatedTo
 
 function synthetic(exports) {
   const names = Object.keys(exports)
@@ -63,6 +65,18 @@ const modules = new Map([
   ['@hermes/plugin-sdk', synthetic({
     host,
     Tip: (props) => ({ type: 'Tip', props }),
+    Button: 'Button',
+    Codicon: 'Codicon',
+    DropdownMenu: 'DropdownMenu',
+    DropdownMenuContent: 'DropdownMenuContent',
+    DropdownMenuItem: 'DropdownMenuItem',
+    DropdownMenuTrigger: 'DropdownMenuTrigger',
+    Popover: 'Popover',
+    PopoverContent: 'PopoverContent',
+    PopoverTrigger: 'PopoverTrigger',
+    PALETTE_AREA: 'palette',
+    ROUTES_AREA: 'routes',
+    SIDEBAR_NAV_AREA: 'sidebar.nav',
     STATUSBAR_AREAS: { right: 'statusBar.right' },
     TRANSCRIPT_DIRECTIVE_AREA: 'transcript.directive',
   })],
@@ -110,10 +124,18 @@ await plugin.register({
 })
 await new Promise((r) => setTimeout(r, 100)) // let wiring settle
 
-assert.deepEqual(
-  contributions.map((c) => c.id).sort(),
-  ['chip', 'enqueue', 'pane'].sort(),
-  'pane + status chip + enqueue directive registered')
+const pane = contributions.find((c) => c.area === 'panes')
+const page = contributions.find((c) => c.area === 'routes')
+const nav = contributions.find((c) => c.area === 'sidebar.nav')
+const palette = contributions.find((c) => c.area === 'palette')
+assert.equal(pane.data.dock.pane, 'sessions', 'pane still docks beside sessions')
+assert.equal(page.render().type, pane.render().type, 'page and pane use the same board')
+assert.equal(page.render().props.page, true, 'page renders the workspace layout')
+assert.equal(nav.data.path, page.data.path, 'nav reaches the workspace page')
+palette.data.run()
+assert.equal(navigatedTo, page.data.path, 'palette command reaches the workspace page')
+assert.ok(contributions.some((c) => c.area === 'statusBar.right'), 'status bar chip registered')
+assert.ok(contributions.some((c) => c.area === 'transcript.directive'), 'enqueue directive registered')
 
 // ── 1. review gate verdicts (v1.4.3 orphan semantics + healthy paths) ───────
 reviewLines = [REVIEW_SPAWN(4 * H)] // orphan: no terminal line, older than REVIEW_STALL_MS (3h)
@@ -181,5 +203,5 @@ assert.match(st.cards[0].err || '', /re-queued/)
 assert.ok(st.resumeHint && st.resumeHint.n === 1, 'resume hint visible with incarnation count')
 
 dispose()
-console.log('prompt-queue v1.4.4 smoke test passed (review gate 5, compaction gate 5, picker order 1, hydration 4)')
+console.log('Prompt Queue smoke test passed (UI contributions, review and compaction gates, picker order, hydration)')
 process.exit(0)

@@ -1424,6 +1424,7 @@ const STATUS_META = {
 
 
 const QUEUE_PATH = '/prompt-queue'
+const MENU_BACKGROUND = 'var(--ui-bg-elevated, var(--ui-bg-editor))'
 const QUEUE_STYLES = `
   @keyframes pq-pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
   @media (prefers-reduced-motion: reduce) {
@@ -1584,7 +1585,7 @@ function SettingsMenu() {
             'data-pq-settings': 'menu',
             style: {
               position: 'absolute', zIndex: 40, top: '100%', right: '6px', marginTop: '2px',
-              background: 'var(--ui-background, var(--ui-panel, #1c1c1e))',
+              background: MENU_BACKGROUND,
               border: '1px solid var(--ui-stroke-secondary)', borderRadius: '6px',
               boxShadow: '0 8px 24px rgba(0,0,0,0.35)', padding: '6px', width: '250px',
             },
@@ -1702,7 +1703,7 @@ function IngestMenu() {
             'data-pq-ingest': 'menu',
             style: {
               position: 'absolute', zIndex: 40, top: '100%', right: '6px', marginTop: '2px',
-              background: 'var(--ui-background, var(--ui-panel, #1c1c1e))',
+              background: MENU_BACKGROUND,
               border: '1px solid var(--ui-stroke-secondary)', borderRadius: '6px',
               boxShadow: '0 8px 24px rgba(0,0,0,0.35)', padding: '6px', width: '270px', maxWidth: 'calc(100% - 12px)',
             },
@@ -1856,7 +1857,7 @@ function TargetPicker({ value, inline = false, onSelect }) {
       position: 'absolute', zIndex: 30, left: 0, right: 0,
       ...(goUp ? { bottom: '100%', marginBottom: '2px' } : { top: '100%', marginTop: '2px' }),
     }),
-    background: 'var(--ui-background, var(--ui-panel, #1c1c1e))',
+    background: MENU_BACKGROUND,
     border: '1px solid var(--ui-stroke-secondary)', borderRadius: '6px',
     boxShadow: inline ? undefined : '0 8px 24px rgba(0,0,0,0.35)',
     overflowY: 'auto', maxHeight,

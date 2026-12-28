@@ -102,8 +102,9 @@ gating — though batching prompts one-at-a-time is still handy.)
   edited block adds its new version. Caps: 50 files / 256KB per file /
   200 cards per run. Windows-only for now — file access rides the gated
   `shell.exec` cmd.exe door (no fs API in the renderer; see Requirements).
-- **Restart-safe** — queue state persists via plugin storage; a card running
-  across an app restart is re-attached (or re-queued, never dropped).
+- **Restart recovery** — queue state persists in plugin storage. When Hermes
+  provides a turn receipt, Prompt Queue checks it after a Desktop reload.
+  Unconfirmed turns stay in the Queue tab under **Needs verification**.
 - **`::enqueue{prompt="…"}` transcript directive** — a chat turn can
   *suggest* a card (deduped by a real `dedupeKey` prop). Default is
   **ask-first**: the directive renders a chip showing the suggested prompt
@@ -120,16 +121,20 @@ gating — though batching prompts one-at-a-time is still handy.)
 
 ```
 queued → launching → running → review-wait → done
-              └────────┴─────────┴──┴─────────→ failed (with retry)
+              └────────┴──────────────────────→ failed (with retry)
+                       └──────────────────────→ needs verification (queue held)
 ```
 
-Per-card watchdogs: 10 s `busyBySession` poll (missed-event fallback),
-12 h hard stall → `failed` (session left open, not force-closed). Sized for
-local-model turns (observed 1–4 h on this box); real completions come from
-`message.complete` + the poll, the stall is only the hung-session tripwire.
-If the gateway queues a prompt behind a target's in-flight turn (submit
-response `status: "queued"`), the card shows `⏳ queued in target` and
-completes on the *drained* turn's completion, not the in-flight one.
+On current gateways, Prompt Queue saves a submission ID before sending and
+reuses it for a connection retry. The gateway's receipt identifies the exact
+turn across queueing, execution, and reconnects. After a successful turn, the
+card waits for the background review separately.
+
+For older gateways, a directly started turn can finish on its completion
+event. If the outcome is uncertain, the queue holds on **Needs verification**.
+Open the session to check the outcome. Use **Check turn status** when the card
+has a gateway submission or receipt, or resolve the card through **Card actions**
+before pressing **Start queue** again.
 
 ## Install
 

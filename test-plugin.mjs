@@ -245,12 +245,13 @@ host.request = async (method, params) => {
   return baseRequest(method, params)
 }
 
-await restorePausedQueue([{ id: 'failed', text: 'Retry later', title: 'Retry later', status: 'failed', ts: 1 }])
+await restorePausedQueue([{ id: 'failed', text: 'Retry later', title: 'Retry later', status: 'failed', ts: 1, queuedBehind: true }])
 t.retryCard('failed')
 t.addCard('Add while paused')
 await sleep(150)
 assert.deepEqual(t.getState().cards.map((c) => c.status), ['queued', 'queued'])
 assert.equal(activeReads, 0, 'adding or retrying while paused does not wake the runner')
+assert.equal(t.getState().cards[0].queuedBehind, false, 'a retry clears the previous attempt’s queued status')
 
 await restorePausedQueue([])
 t.play()
@@ -270,6 +271,120 @@ await waitFor(() => submissions.length > 0, 'retrying in an idle, started queue 
 assert.deepEqual(submissions, ['Prompt added after Start'], 'only the first queued prompt is dispatched')
 assert.equal(t.getState().cards[1].status, 'queued', 'the next prompt waits for the running card')
 
+function complete(sessionId) {
+  eventHandlers.get('message.complete')({ session_id: sessionId, payload: { status: 'complete' } })
+}
+
+t.pause()
+complete('queue-test')
+await waitFor(() => t.getState().cards[0]?.status === 'review-wait', 'a legacy streaming turn reaches the review gate')
+t.forceDoneCard(failedCard.id)
+await sleep(0)
+
+// ── 6. a session completion is only a signal to check the specific receipt (#2) ──
+await restorePausedQueue([])
+const owner = { connectionId: 'test-machine', profile: 'default' }
+host.state.connectionId = { get: () => owner.connectionId }
+host.state.gatewayProfile = { get: () => owner.profile }
+const target = { session_id: localSessionId, stored_session_id: localSessionId, authority_epoch: 1, running: false, pending: [] }
+const receipt = { admission_id: 'queue-admission', ref: { session_id: localSessionId }, status: 'queued', outcome: null }
+let ownerReceipt = receipt
+let receiptReads = 0
+const sends = []
+host.request = async (method, params) => {
+  if (method === 'session.resume') return target
+  if (method === 'prompt.submit') {
+    const saved = stored.get('prompt-queue-state-v1')
+    assert.equal(saved.cards[0].attempt.submissionId, params.submission_id, 'persist the submission ID before sending')
+    assert.equal(params.session_id, localSessionId, 'the pasted session ID reaches the gateway unchanged')
+    sends.push(params.submission_id)
+    if (sends.length === 1) throw new Error('Simulated lost submit response')
+    return receipt
+  }
+  if (method === 'prompt.receipt') {
+    assert.equal(params.admission_id, receipt.admission_id)
+    receiptReads++
+    return ownerReceipt
+  }
+  return baseRequest(method, params)
+}
+t.addCard('Wait for the right turn', localSessionId)
+const trackedId = t.getState().cards[0].id
+const tracked = t.runCard(trackedId)
+await waitFor(() => receiptReads === 1, 'an ordinary queued receipt is tracked by admission ID')
+assert.ok(sends[0], 'Durable sends identify the attempt')
+assert.deepEqual(sends, [sends[0], sends[0]], 'a lost acknowledgement retries the same submission ID')
+complete(localSessionId)
+await waitFor(() => receiptReads === 2, 'a completion in the same session triggers a receipt check')
+assert.equal(t.getState().cards[0].status, 'running', 'another turn completing leaves a queued admission active')
+await sleep(0) // let that receipt read finish before delivering the next event
+
+ownerReceipt = { ...receipt, status: 'terminal', outcome: 'completed' }
+complete(localSessionId)
+await waitFor(() => t.getState().cards[0].status === 'review-wait', 'only the matching completed admission reaches review')
+t.forceDoneCard(trackedId)
+await tracked
+assert.equal(t.getState().cards[0].status, 'done')
+
+// Reload a saved receipt. A restart-lost turn holds the queue until it can be verified.
+const savedAttempt = t.getState().cards[0].attempt
+ownerReceipt = { ...receipt, status: 'unknown' }
+await restorePausedQueue([{ id: 'restored', sid: localSessionId, stored: localSessionId, attempt: savedAttempt,
+  text: 'Recovered prompt', title: 'Recovered prompt', status: 'running', ts: 1 }])
+await waitFor(() => t.getState().cards[0].status === 'needs-verification', 'a restart-lost receipt requires verification')
+t.play()
+assert.equal(t.getState().playing, false, 'Start stays paused while a turn outcome is unknown')
+ownerReceipt = { ...receipt, status: 'terminal', outcome: 'completed' }
+const recheck = t.checkCardStatus('restored')
+await waitFor(() => t.getState().cards[0].status === 'review-wait', 'rechecking a confirmed receipt reaches the review gate')
+t.forceDoneCard('restored')
+await recheck
+assert.equal(sends.length, 2, 'recovery only reads the receipt')
+
+ownerReceipt = { ...receipt, status: 'terminal', outcome: 'failed' }
+await restorePausedQueue([{ id: 'failed-turn', sid: localSessionId, attempt: savedAttempt,
+  text: 'An explicitly failed turn', title: 'An explicitly failed turn', status: 'running', ts: 1 }])
+await waitFor(() => t.getState().cards[0].status === 'failed', 'an explicit failure still reaches the Failed tab')
+assert.equal(t.getState().cards[0].queuedBehind, false)
+
+// A successful turn with an overdue review stays in the review gate, not the Retry tab.
+reviewLines = [REVIEW_SPAWN(5 * M)]
+await restorePausedQueue([{ id: 'review', attempt: savedAttempt, sid: localSessionId,
+  text: 'Already completed', title: 'Already completed', status: 'review-wait', reviewWaitSince: Date.now() - 4 * H, ts: 1 }])
+await waitFor(() => t.getState().cards[0].holdingReview, 'a still-active review remains visible after the review deadline')
+t.retryCard('review')
+assert.equal(t.getState().cards[0].status, 'review-wait', 'a successful prompt cannot be retried to release its review hold')
+t.forceDoneCard('review')
+
+// A fresh legacy session has no earlier turn to mistake for the queued prompt.
+await restorePausedQueue([])
+let legacySubmit
+host.request = async (method, params) => {
+  if (method === 'session.create') return { session_id: 'legacy-new', stored_session_id: 'legacy-new' }
+  if (method === 'prompt.submit') {
+    legacySubmit = params
+    return { status: 'queued' }
+  }
+  return baseRequest(method, params)
+}
+t.addCard('Fresh session on an older gateway')
+const legacyId = t.getState().cards[0].id
+const legacyRun = t.runCard(legacyId)
+await waitFor(() => t.getState().cards[0].queuedBehind, 'a fresh legacy session waits for its queued turn')
+assert.equal(legacySubmit.submission_id, undefined, 'legacy sends use the legacy wire shape')
+complete('legacy-new')
+await waitFor(() => t.getState().cards[0].status === 'review-wait', 'the fresh legacy session’s completion is accepted')
+t.forceDoneCard(legacyId)
+await legacyRun
+
+await restorePausedQueue([])
+const legacyFollowup = { session_id: 'legacy-new', running: false }
+const legacyRequest = host.request
+host.request = (method, params) => method === 'session.resume' ? legacyFollowup : legacyRequest(method, params)
+t.addCard('Queued follow-up without a receipt', 'legacy-new')
+await t.runCard(t.getState().cards[0].id)
+assert.equal(t.getState().cards[0].status, 'needs-verification', 'an unidentifiable legacy follow-up never becomes a false failure')
+
 dispose()
-console.log('Prompt Queue smoke test passed (UI contributions, review and compaction gates, picker order, hydration, idle queue scheduling)')
+console.log('Prompt Queue smoke test passed (UI contributions, gates, session targets, hydration, scheduling, turn receipts)')
 process.exit(0)

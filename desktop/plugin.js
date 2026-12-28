@@ -3,7 +3,7 @@
 // Each card = a prompt + a MODE (where it runs). Play (manual) drains the
 // queue strictly top-down:
 //   GLOBAL GATE (any session working?) → resolve target mode →
-//   prompt.submit → wait turn (message.complete for that session) → strict
+//   prompt.submit → verify the turn's outcome → strict
 //   review gate (no background review may still be running) → mark done →
 //   close the one-shot session's slot (new/project modes only) → next card.
 // Modes (Phase 2): new / session / project / bot — a mode is a named target
@@ -33,12 +33,13 @@
 // Renderer-only disk plugin (loaded uncompiled): only @hermes/plugin-sdk /
 // react / react/jsx-runtime resolve. UI is written with jsx() calls.
 //
-// State: ctx.storage JSON ({v, cards, playing, hydrate}) — schema v4.
+// State: ctx.storage JSON ({v, cards, playing, hydrate}) — schema v5.
 // `hydrate` = re-import diagnostics {n, at, inFlight, requeued}; a v3 payload
 // simply lacks it and hydrate() treats absence as the first incarnation. Card:
 //   { id, text, title, status, sid?, stored?, err?, ts, doneAt?,
 //     target?, targetTitle?, projectName? }
-//   status: queued | launching | running | review-wait | done | failed
+//   status: queued | launching | running | needs-verification | review-wait | done | failed | skipped
+//   attempt: the submission identity, gateway owner, and receipt (when available).
 //   target is a MODE STRING resolved at fire time (Phase 2 modes framework):
 //     'new'              → new mode: fresh session (default)
 //     <session key>      → session mode: follow-up into that existing session
@@ -74,17 +75,13 @@ import { useSyncExternalStore, useState, useEffect, useRef, Fragment } from 'rea
 const STORE_KEY = 'prompt-queue-state-v1'
 const REVIEW_POLL_MS = 20000
 const TURN_FALLBACK_POLL_MS = 10000
-// Last-resort backstop: fail a card only if its session shows NO completion
-// for this long after submit. Sized for local-model turns (observed up to
-// ~3.7h on this box); 1h fired false "turn stall" failures on healthy long
-// turns. Real completions are caught by message.complete + the 10s busy
-// poll, so this only trips on genuinely hung sessions.
+// Long local-model turns can take hours. An expired wait requires verification
+// before the queue can dispatch another card.
 const TURN_STALL_MS = 12 * 60 * 60 * 1000
+const LEGACY_IDLE_MS = 90 * 1000
 const REVIEW_SPAWN_GRACE_MS = 30000 // reviews fork AFTER the turn ends; wait this long before accepting "none spawned"
 // Review-gate backstop AND orphan-spawn ceiling (two roles, one constant):
-// (1) waitReview: a card may sit in 'review-wait' at most this long before it
-// fails with a retry hint — the last-resort tripwire when the in-memory poll
-// timer was lost and the 20s log poll can't see a fresh spawn.
+// (1) waitReview: show a hold after this long while a fresh review is active.
 // (2) reviewCleared: a bg-review SPAWN MARKER older than this with no terminal
 // line is an ORPHAN, not an active review — the thread lives inside the gateway
 // process, so a reboot/kill/OOM mid-review dies without logging anything and
@@ -184,17 +181,16 @@ function patchCard(id, patch) {
   if (!card(id)) return
   set({ cards: state.cards.map((c) => (c.id === id ? { ...c, ...patch } : c)) })
 }
+function writeQueue() {
+  if (!engineCtx?.storage) throw new Error('Queue storage unavailable')
+  return engineCtx.storage.set(STORE_KEY, { v: 5, cards: state.cards, playing: false, hydrate: state.hydrateInfo || null })
+}
 function persist() {
   if (persistTimer) return
   persistTimer = setTimeout(async () => {
     persistTimer = null
     try {
-      if (engineCtx && engineCtx.storage) {
-        // `playing` is intentionally persisted as false (restart-safe): no
-        // fresh process ever auto-launches cards. The hydrate diagnostics
-        // (v4) ride along so the next incarnation can count re-imports.
-        await engineCtx.storage.set(STORE_KEY, { v: 4, cards: state.cards, playing: false, hydrate: state.hydrateInfo || null })
-      }
+      if (engineCtx) await writeQueue()
     } catch { /* storage blip — retried on the next transition */ }
   }, 400)
 }
@@ -932,34 +928,56 @@ async function resolveTarget(c) {
 
 // ── engine ──────────────────────────────────────────────────────────────────
 let inFlight = 0
-const turnTimers = new Map()   // card id → { interval, timeout }
-const reviewTimers = new Map() // card id → interval
-// card id → { phase, idleSince }: cards whose prompt the gateway QUEUED
-// behind the target's in-flight turn (submit response status "queued").
-//   phase 'inflight' — the target's current turn is still running; its
-//     message.complete is NOT ours (poll flips to 'gap' when busy clears,
-//     or the event handler flips it when the completion lands).
-//   phase 'gap'      — in-flight turn ended, drain pending. The session is
-//     idle in this gap; the gateway restarts it with our prompt within
-//     seconds (busy true again → entry dropped, normal tracking resumes).
-//     If the drain never starts within 90s, the card fails cleanly.
-const queuedBehind = new Map()
+const turnTimers = new Map()
+const reviewTimers = new Map()
+const legacyCompletions = new Map()
 
-async function submitWithRetry(sid, text) {
-  let lastErr = null
-  for (let i = 0; i < SUBMIT_RETRIES; i++) {
+function gatewayOwner() {
+  return {
+    connectionId: host.state.connectionId?.get() ?? null,
+    profile: host.state.gatewayProfile?.get() ?? host.state.profile?.get() ?? null,
+  }
+}
+
+function onGatewayOwner(owner) {
+  const current = gatewayOwner()
+  return current.connectionId === owner.connectionId && current.profile === owner.profile
+}
+
+async function requestForOwner(owner, method, params) {
+  if (!onGatewayOwner(owner)) throw new Error('Return to the gateway and profile that received this prompt.')
+  return host.request(method, params)
+}
+
+function requestForAttempt(c, method, params = {}) {
+  return requestForOwner(c.attempt.owner, method, {
+    session_id: c.sid,
+    ...(c.attempt.profile ? { profile: c.attempt.profile } : {}),
+    ...params,
+  })
+}
+
+async function submitWithRetry(c) {
+  const { attempt } = c
+  const params = { text: c.text, ...(attempt.durable ? { submission_id: attempt.submissionId } : {}) }
+  const limit = attempt.durable ? SUBMIT_RETRIES : 1
+  for (let i = 0; i < limit; i++) {
+    if (!engineCtx) return {}
     try {
-      return await host.request('prompt.submit', { session_id: sid, text })
+      return { receipt: await requestForAttempt(c, 'prompt.submit', params) }
     } catch (e) {
-      lastErr = e
-      if (i < SUBMIT_RETRIES - 1) await new Promise((r) => setTimeout(r, 3000))
+      const refused = e?.data?.admitted === false || e?.code === 4000
+      if (refused || i + 1 === limit || !onGatewayOwner(attempt.owner)) {
+        return { error: errMsg(e), refused: refused && i === 0 }
+      }
+      await new Promise((r) => setTimeout(r, 3000))
     }
   }
-  throw lastErr
 }
 
 async function pump() {
-  if (inFlight > 0 || !state.playing) return
+  if (!engineCtx || inFlight > 0 || !state.playing || state.cards.some((c) =>
+    c.status === 'running' || c.status === 'review-wait' || c.status === 'needs-verification')) return
   const next = state.cards.find((c) => c.status === 'queued')
   if (!next) { set({ modelBusy: false }); return }
   inFlight++
@@ -973,16 +991,22 @@ async function pump() {
     if (verdict === 'paused' || !state.playing) return
     await runCard(next.id)
   } catch (e) {
-    patchCard(next.id, { status: 'failed', err: 'engine: ' + errMsg(e), ts: Date.now() })
+    const status = card(next.id)?.status
+    if (status === 'running') {
+      await finishTurn(next.id, { unverified: 'Could not verify this turn. ' + errMsg(e) })
+    } else if (status === 'queued' || status === 'launching') {
+      patchCard(next.id, { status: 'failed', err: 'engine: ' + errMsg(e), ts: Date.now() })
+    }
   } finally {
     inFlight--
-    if (state.playing) setTimeout(pump, 250)
+    if (engineCtx && state.playing) setTimeout(pump, 250)
   }
 }
 
 async function runCard(id) {
   const c = card(id)
   if (!c) return
+  const owner = gatewayOwner()
 
   // 1 — attach to the target: a NEW session, or an EXISTING one (C1).
   // Final pre-launch check: the global gate again, so a review that forked
@@ -992,7 +1016,7 @@ async function runCard(id) {
     const v2 = await waitForModelFree()
     if (v2 === 'paused') return
   }
-  patchCard(id, { status: 'launching', ts: Date.now(), err: null })
+  patchCard(id, { status: 'launching', ts: Date.now(), err: null, queuedBehind: false })
   // Mode framework (Phase 2): card.target is a MODE STRING — resolve it to
   // session params now. A resolution failure fails the card with a readable
   // error; it must never wedge (the Phase-1 "stuck card" class).
@@ -1005,16 +1029,18 @@ async function runCard(id) {
   }
   let sid
   let stored
+  let session
   if (plan.kind === 'new') {
     let created
     try {
-      created = await host.request('session.create', { title: c.title, ...(plan.createCwd ? { cwd: plan.createCwd } : {}) })
+      created = await requestForOwner(owner, 'session.create', { title: c.title, ...(plan.createCwd ? { cwd: plan.createCwd } : {}) })
     } catch (e) {
       patchCard(id, { status: 'failed', err: 'session.create: ' + errMsg(e), ts: Date.now() })
       return
     }
     sid = created && (created.session_id || created.sessionId)
     stored = created && (created.stored_session_id || created.storedSessionId)
+    session = created
     if (!sid) {
       patchCard(id, { status: 'failed', err: 'session.create returned no id', ts: Date.now() })
       return
@@ -1029,168 +1055,239 @@ async function runCard(id) {
     // active profile's plain sessions.
     let resumed
     try {
-      resumed = await host.request('session.resume', { session_id: plan.sid, ...(plan.botProfile ? { profile: plan.botProfile } : {}) })
+      resumed = await requestForOwner(owner, 'session.resume', { session_id: plan.sid, ...(plan.botProfile ? { profile: plan.botProfile } : {}) })
     } catch (e) {
       patchCard(id, { status: 'failed', err: 'session.resume: ' + errMsg(e), ts: Date.now() })
       return
     }
     sid = resumed && (resumed.session_id || resumed.sessionId)
     stored = plan.stored
+    session = resumed
     if (!sid) {
       patchCard(id, { status: 'failed', err: 'session.resume returned no id', ts: Date.now() })
       return
     }
   }
-  const isNew = plan.kind === 'new'
-  patchCard(id, { sid, stored, status: 'running', ts: Date.now() })
-
-  // 2 — send the prompt. If the target is mid-turn the gateway ACCEPTS but
-  // QUEUES it (response status "queued"); the prompt runs after the in-flight
-  // turn ends. Track that so waitTurn skips the in-flight turn's completion
-  // (which would otherwise mark us done before our turn even starts).
-  let subRes
+  const attempt = {
+    owner,
+    profile: plan.botProfile || null,
+    createdSession: plan.kind === 'new',
+    // The canonical session snapshot proves that keyed sends are supported.
+    durable: typeof session.authority_epoch === 'number' && Array.isArray(session.pending),
+    submissionId: globalThis.crypto?.randomUUID?.() || uid(),
+  }
+  patchCard(id, { sid, stored, attempt, status: 'running', ts: Date.now() })
   try {
-    subRes = await submitWithRetry(sid, c.text)
+    // Journal the attempt before the gateway can accept it.
+    await writeQueue()
   } catch (e) {
-    patchCard(id, { status: 'failed', err: 'prompt.submit: ' + errMsg(e), ts: Date.now() })
-    if (isNew) host.request('session.close', { session_id: sid }).catch(() => {}) // never close a target session
+    patchCard(id, { status: 'failed', err: 'Could not save the submission: ' + errMsg(e), ts: Date.now() })
+    closeOwnedSession(card(id))
     return
   }
-  if (subRes && (subRes.status === 'queued' || subRes.status === 'pending')) {
-    queuedBehind.set(id, { phase: 'inflight', idleSince: null })
-    patchCard(id, { queuedBehind: true, ts: Date.now() })
-  }
+  if (!engineCtx) return
 
-  // 3 — wait for turn completion
-  const ok = await waitTurn(id, sid)
-  const cur = card(id)
-  if (!cur || cur.status === 'failed' || cur.status === 'done') return // removed/failed meanwhile
-  if (!ok) {
-    const hours = Math.round(TURN_STALL_MS / 3600000)
-    patchCard(id, { status: 'failed', err: `turn stall: no completion after ${hours}h (session left open)`, ts: Date.now() })
-    return // don't close a session that may still be working
+  // Older gateways can complete a streaming turn before the submit reply arrives.
+  if (!attempt.durable) legacyCompletions.set(id, { outcome: null, acceptsEvents: !session.running && !isBusy(sid) })
+  const active = card(id)
+  const { receipt, error, refused } = await submitWithRetry(active)
+  if (error) {
+    legacyCompletions.delete(id)
+    await finishTurn(id, refused ? { failed: 'prompt.submit: ' + error, closeSession: true } : {
+      unverified: 'Hermes did not confirm this submission. Check the target session before sending it again. ' + error,
+    })
+    return
   }
-
-  // 4 — strict review gate (reviews fork AFTER the turn ends).
-  // reviewWaitSince is persisted so a remount/backstop measures from here,
-  // not from a later timer rebuild.
-  patchCard(id, { status: 'review-wait', reviewWaitSince: Date.now(), ts: Date.now() })
-  await waitReview(id)
-  const cur2 = card(id)
-  if (!cur2 || cur2.status === 'failed') return
-
-  // 5 — done. Free the active-session slot for sessions THIS queue created
-  // (the sidebar row stays). Target sessions are never closed by the plugin
-  // — the normal idle reaper frees their slot.
-  patchCard(id, { status: 'done', doneAt: Date.now(), ts: Date.now() })
-  if (isNew) {
-    setTimeout(() => {
-      host.request('session.close', { session_id: sid }).catch(() => {})
-    }, CLOSE_AFTER_DONE_MS)
+  if (receipt?.voice_stopped) {
+    legacyCompletions.delete(id)
+    await finishTurn(id, { failed: 'Hermes treated the input as a voice stop command.', closeSession: true })
+    return
   }
+  if (receipt?.admission_id) {
+    legacyCompletions.delete(id)
+    patchCard(id, { attempt: { ...attempt, admissionId: receipt.admission_id }, queuedBehind: receipt.status === 'queued' })
+    try { await writeQueue() } catch { /* the regular persistence cycle retries */ }
+    await finishTurn(id, await waitTurn(id, receipt))
+    return
+  }
+  // A legacy queued reply is only attributable in a fresh session created by this card.
+  const queued = receipt?.status === 'queued' || receipt?.status === 'pending'
+  if (!attempt.durable && (receipt?.status === 'streaming' || (queued && attempt.createdSession))) {
+    const legacy = legacyCompletions.get(id)
+    if (legacy) legacy.acceptsEvents = true
+    if (queued) patchCard(id, { queuedBehind: true })
+    await finishTurn(id, await waitTurn(id))
+    return
+  }
+  legacyCompletions.delete(id)
+  await finishTurn(id, { unverified: 'Hermes did not identify this turn. Check the target session before sending it again.' })
 }
 
-// Resolves true when the turn completed (event or busy=false watchdog),
-// false on the stall backstop (TURN_STALL_MS).
-function waitTurn(id, sid) {
+async function finishTurn(id, outcome) {
+  if (!engineCtx || !outcome || card(id)?.status !== 'running') return
+  if (outcome.unverified) {
+    patchCard(id, { status: 'needs-verification', err: outcome.unverified, queuedBehind: false, ts: Date.now() })
+    pause()
+    return
+  }
+  if (outcome.failed) {
+    patchCard(id, { status: 'failed', err: outcome.failed, queuedBehind: false, ts: Date.now() })
+    if (outcome.closeSession) closeOwnedSession(card(id))
+    return
+  }
+  if (!outcome.completed) return
+  const now = Date.now()
+  patchCard(id, { status: 'review-wait', reviewWaitSince: now, queuedBehind: false, err: null, ts: now })
+  await finishReview(id)
+}
+
+function turnReceiptOutcome(c, receipt) {
+  if (receipt?.admission_id !== c.attempt.admissionId ||
+      (receipt?.ref?.session_id && receipt.ref.session_id !== c.sid)) {
+    return { unverified: 'Hermes returned a receipt for a different turn. Check the target session.' }
+  }
+  switch (receipt.status) {
+    case 'queued':
+    case 'started':
+      return null
+    case 'unknown':
+      return { unverified: 'Hermes lost track of this turn during a restart. Check the target session before continuing.' }
+    case 'terminal':
+      if (receipt.outcome === 'completed' || receipt.outcome === 'steered') return { completed: true }
+      if (['failed', 'interrupted', 'cancelled', 'rejected'].includes(receipt.outcome)) {
+        return { failed: 'Hermes reports this turn was ' + receipt.outcome + '.' }
+      }
+      break
+  }
+  return { unverified: 'Hermes did not report a definite outcome for this turn. Check the target session.' }
+}
+
+function waitTurn(id, initialReceipt) {
   return new Promise((resolve) => {
     let settled = false
-    const finish = (ok) => {
+    let reading = false
+    let idleSince = null
+    const finish = (outcome) => {
       if (settled) return
       settled = true
-      const t = turnTimers.get(id)
-      if (t) { clearInterval(t.interval); clearTimeout(t.timeout); turnTimers.delete(id) }
-      queuedBehind.delete(id)
-      resolve(ok)
+      clearInterval(interval)
+      clearTimeout(timeout)
+      turnTimers.delete(id)
+      legacyCompletions.delete(id)
+      resolve(outcome)
     }
-    const interval = setInterval(() => {
+    const check = async () => {
+      if (settled || reading) return
       const c = card(id)
-      if (!c) return finish(true)
-      if (c.status !== 'running' && c.status !== 'launching') return finish(true)
-      const q = queuedBehind.get(id)
-      if (q) {
-        const busy = isBusy(sid)
-        if (q.phase === 'inflight') {
-          if (busy) return // target's in-flight turn still running — not ours
-          q.phase = 'gap' // turn ended (completion pending or missed)
-        }
-        // phase 'gap': between the in-flight completion and our drain.
-        if (busy) { queuedBehind.delete(id); return } // our turn started
-        if (q.idleSince == null) q.idleSince = Date.now()
-        else if (Date.now() - q.idleSince > 90 * 1000) {
-          patchCard(id, { status: 'failed', err: 'queued in target, but the queued turn never started (session left open)', ts: Date.now() })
-          finish(true)
+      if (c?.status !== 'running') return finish(null)
+      if (!onGatewayOwner(c.attempt.owner)) {
+        return finish({ unverified: 'Return to the gateway and profile that received this prompt to check its status.' })
+      }
+      if (c.attempt.admissionId) {
+        reading = true
+        try {
+          const receipt = await requestForAttempt(c, 'prompt.receipt', { admission_id: c.attempt.admissionId })
+          if (settled) return
+          const outcome = turnReceiptOutcome(c, receipt)
+          if (outcome) return finish(outcome)
+          const queued = receipt.status === 'queued'
+          if (card(id)?.queuedBehind !== queued) patchCard(id, { queuedBehind: queued })
+        } catch (e) {
+          if (e?.code === -32601 || ['not_found', 'permission_denied'].includes(e?.data?.reason)) {
+            finish({ unverified: 'The gateway could not find or read this turn receipt. Check the target session.' })
+          }
+          // On disconnect, poll the same receipt again when the gateway returns.
+        } finally {
+          reading = false
         }
         return
       }
-      if (!isBusy(sid)) {
-        // busy cleared — give a late message.complete a beat to land first
-        setTimeout(() => {
-          const c2 = card(id)
-          if (c2 && (c2.status === 'running' || c2.status === 'launching')) finish(true)
-        }, 5000)
+      const completion = legacyCompletions.get(id)?.outcome
+      if (completion) return finish(completion)
+      if (isBusy(c.sid)) idleSince = null
+      else if (idleSince == null) idleSince = Date.now()
+      else if (Date.now() - idleSince >= LEGACY_IDLE_MS) {
+        finish({ unverified: 'The target session is idle and Hermes did not report this turn finishing. Check the session.' })
       }
-    }, TURN_FALLBACK_POLL_MS)
-    const timeout = setTimeout(() => finish(false), TURN_STALL_MS)
-    turnTimers.set(id, { interval, timeout })
+    }
+    const interval = setInterval(check, TURN_FALLBACK_POLL_MS)
+    const timeout = setTimeout(() => finish({
+      unverified: 'Hermes did not confirm this turn’s outcome before the wait expired. Check the target session.',
+    }), TURN_STALL_MS)
+    turnTimers.set(id, { check, finish })
+    if (initialReceipt) {
+      const outcome = turnReceiptOutcome(card(id), initialReceipt)
+      if (outcome) return finish(outcome)
+    }
+    void check()
   })
 }
 
-// Resolves once no background review is running, after the spawn grace.
-// reviewWaitSince is persisted on the card (not just a local startedAt) so a
-// pane remount that rebuilds this timer — or the REVIEW_STALL_MS backstop —
-// measures from the ORIGINAL wait start, not the remount.
+// Wait from the original review start so a reload does not reset the grace period.
 function waitReview(id) {
   return new Promise((resolve) => {
     let settled = false
-    const c0 = card(id)
-    const startedAt = (c0 && c0.reviewWaitSince) || Date.now()
-    const finish = () => {
+    let reading = false
+    const startedAt = card(id)?.reviewWaitSince || Date.now()
+    const finish = (cleared) => {
       if (settled) return
       settled = true
-      const t = reviewTimers.get(id)
-      if (t) clearInterval(t)
+      clearInterval(interval)
       reviewTimers.delete(id)
-      patchCard(id, { holdingReview: false, reviewWaitSince: null })
-      resolve()
+      resolve(cleared)
     }
     const check = async () => {
-      if (settled) return
+      if (settled || reading) return
       const c = card(id)
-      if (!c || c.status !== 'review-wait') return finish()
+      if (c?.status !== 'review-wait') return finish(false)
       if (Date.now() - startedAt < REVIEW_SPAWN_GRACE_MS) return
-      const verdict = await reviewCleared()
-      if (verdict === true) return finish()
-      if (verdict === 'error') {
-        // Verification unavailable: hold by default (fail CLOSED) so a log
-        // blip can never release the next card while a review may run.
-        // The 20 s re-poll retries until absence is confirmed. Fail-open is
-        // an explicit opt-in (gear → Gate on error).
-        if (settings.gateFailOpen) return finish()
-        if (!c.holdingReview) patchCard(id, { holdingReview: true })
+      if (c.attempt && !onGatewayOwner(c.attempt.owner)) {
+        const err = 'Return to the original gateway and profile to verify the background review.'
+        if (c.err !== err) patchCard(id, { holdingReview: true, err })
         return
       }
-      // verdict === false after this long: the log still shows an ACTIVE marker
-      // that is FRESH (younger than REVIEW_STALL_MS — orphans now release the
-      // lane in reviewCleared). A fresh-but-ancient-hold usually means the
-      // review thread is hung inside a LIVE gateway process: fail with a hint
-      // instead of holding the lane forever.
+      reading = true
+      const verdict = await reviewCleared()
+      reading = false
+      if (settled || card(id)?.status !== 'review-wait') return finish(false)
+      if (verdict === true || (verdict === 'error' && settings.gateFailOpen)) return finish(true)
+      if (verdict === 'error') {
+        const err = 'The prompt completed. Hermes could not verify the background review.'
+        if (c.err !== err) patchCard(id, { holdingReview: true, err })
+        return
+      }
+      // A review hold is separate from the successful turn it follows.
       if (Date.now() - startedAt > REVIEW_STALL_MS) {
-        patchCard(id, {
-          status: 'failed', holdingReview: false, reviewWaitSince: null,
-          err: `review gate: held the lane for ${Math.round(REVIEW_STALL_MS / 3600000)}h while a fresh (<3h) review marker stayed active — likely a hung review in a live gateway; check agent.log 'bg-review', then retry`,
-          ts: Date.now(),
-        })
-        return finish()
+        const err = 'The prompt completed. The background review is still active; check it before continuing.'
+        if (c.err !== err) patchCard(id, { holdingReview: true, err })
       }
     }
-    reviewTimers.set(id, setInterval(check, REVIEW_POLL_MS))
+    const interval = setInterval(check, REVIEW_POLL_MS)
+    reviewTimers.set(id, { finish })
+    void check()
   })
+}
+
+function closeOwnedSession(c) {
+  if (!c?.attempt?.createdSession || !c.sid) return
+  setTimeout(() => {
+    requestForAttempt(c, 'session.close').catch(() => {})
+  }, CLOSE_AFTER_DONE_MS)
+}
+
+async function finishReview(id) {
+  if (reviewTimers.has(id) || !await waitReview(id)) return
+  const c = card(id)
+  if (!engineCtx || c?.status !== 'review-wait') return
+  const now = Date.now()
+  patchCard(id, { status: 'done', doneAt: now, ts: now, reviewWaitSince: null, holdingReview: false, err: null })
+  closeOwnedSession(c)
+  void pump()
 }
 
 // ── user actions ────────────────────────────────────────────────────────────
 function play() {
-  if (!state.playing) {
+  if (!state.playing && !state.cards.some((c) => c.status === 'needs-verification')) {
     // resumeHint (set by hydrate after a reload with pending work) is cleared
     // the moment the user takes back control.
     set({ playing: true, resumeHint: null })
@@ -1220,7 +1317,6 @@ function removeCard(id) {
   if (!c) return
   if (c.status === 'launching' || c.status === 'running' || c.status === 'review-wait') return
   set({ cards: state.cards.filter((x) => x.id !== id) })
-  queuedBehind.delete(id)
 }
 function clearStatus(status) { set({ cards: state.cards.filter((c) => c.status !== status) }) }
 function clearDone() { clearStatus('done') }
@@ -1263,45 +1359,29 @@ function openCardSession(c) {
   host.openSession(key, opts).catch(() => {})
 }
 function retryCard(id) {
-  patchCard(id, { status: 'queued', err: null, sid: null, stored: null, ts: Date.now() })
+  if (card(id)?.status !== 'failed') return
+  patchCard(id, { status: 'queued', err: null, sid: null, stored: null, attempt: null, queuedBehind: false, ts: Date.now() })
   void pump()
 }
-// Manual escape hatch for a wedged 'review-wait' card (lost gate timer, a
-// review that never logged completion, a mis-parsed marker). The work is
-// done — the turn completed before the card entered the gate — so force-done
-// is safe. Closes the one-shot session's slot like the normal done path
-// (stored === sid means the queue created it; target sessions are never
-// closed). The auto sweep (sweepOrphanedReviewWaits) covers the lost-timer
-// case; this is for when you want to decide.
+// Explicit user override for a confirmed turn whose review gate is held.
 function forceDoneCard(id) {
   const c = card(id)
   if (!c || c.status !== 'review-wait') return
-  patchCard(id, { status: 'done', doneAt: Date.now(), holdingReview: false, reviewWaitSince: null, ts: Date.now() })
-  if (c.sid && c.sid === c.stored) {
-    setTimeout(() => { host.request('session.close', { session_id: c.sid }).catch(() => {}) }, CLOSE_AFTER_DONE_MS)
-  }
+  const now = Date.now()
+  patchCard(id, { status: 'done', doneAt: now, holdingReview: false, reviewWaitSince: null, err: null, ts: now })
+  reviewTimers.get(id)?.finish(false)
+  closeOwnedSession(c)
+  void pump()
 }
-// Dead-timer reconciliation: a card in 'review-wait' must have a live
-// waitReview poll, but teardownWired() (pane unmount / plugin dispose) can
-// clear the timer while the card's in-memory status stays 'review-wait' —
-// and if the module isn't re-imported, hydrate() never re-runs to rebuild it,
-// so the card counts forever with the review long done. This sweep (called
-// from the Board's 1 s tick, throttled) re-arms any review-wait card that has
-// no live timer. Idempotent: cards WITH a timer are left alone. This is the
-// actual self-heal for the lost-timer state the REVIEW_STALL_MS backstop
-// can't reach (that one only fires while the timer is still alive).
+
+// Re-arm a review-wait card if its poll is missing.
 let lastReviewSweep = 0
 function sweepOrphanedReviewWaits() {
   const now = Date.now()
   if (now - lastReviewSweep < 10000) return
   lastReviewSweep = now
   for (const c of state.cards) {
-    if (c.status === 'review-wait' && !reviewTimers.has(c.id)) {
-      waitReview(c.id).then(() => {
-        const cur = card(c.id)
-        if (cur && cur.status === 'review-wait') patchCard(c.id, { status: 'done', doneAt: Date.now(), ts: Date.now() })
-      })
-    }
+    if (c.status === 'review-wait' && !reviewTimers.has(c.id)) void finishReview(c.id)
   }
 }
 function reorderCard(fromId, targetId) {
@@ -1314,63 +1394,59 @@ function reorderCard(fromId, targetId) {
   set({ cards })
 }
 
+async function checkCardStatus(id) {
+  const c = card(id)
+  if (c?.status !== 'needs-verification' || !(c.attempt?.admissionId || c.attempt?.durable)) return
+  patchCard(id, { status: 'running', err: null })
+  let receipt
+  if (!c.attempt.admissionId) {
+    try {
+      const snapshot = await requestForAttempt(c, 'session.resume', { omit_messages: true })
+      receipt = snapshot.pending?.find((pending) => pending.input_id === c.attempt.submissionId)
+    } catch (e) {
+      return finishTurn(id, { unverified: errMsg(e) })
+    }
+    if (!receipt?.admission_id) {
+      return finishTurn(id, { unverified: 'Hermes found no pending receipt for this submission. Check the target session history.' })
+    }
+    patchCard(id, { attempt: { ...c.attempt, admissionId: receipt.admission_id }, queuedBehind: receipt.status === 'queued' })
+  }
+  await finishTurn(id, await waitTurn(id, receipt))
+}
+
 // ── hydration (restart-safe) ────────────────────────────────────────────────
 async function hydrate() {
   if (state.hydrated) return
   try {
     const s = await engineCtx.storage.get(STORE_KEY)
     if (s && Array.isArray(s.cards)) {
-      const busy = (host.state.busyBySession.get() || {})
       let requeued = 0
       const cards = s.cards.map((c) => {
-        if (c.status === 'launching' || c.status === 'running') {
-          if (c.sid && busy[c.sid]) return { ...c, status: 'running', err: 're-attached after restart' }
-          if (c.sid && c.stored) return { ...c, status: 'review-wait', err: 're-attached after restart' }
-          requeued += 1
-          return { ...c, status: 'queued', err: 'interrupted before completion — re-queued' }
+        if (c.status !== 'launching' && c.status !== 'running') return c
+        if (c.attempt?.admissionId) return { ...c, status: 'running', err: null }
+        if (c.sid || c.attempt) {
+          return { ...c, status: 'needs-verification', queuedBehind: false,
+            err: 'The queue reloaded before it could verify this turn. Check the target session.' }
         }
-        return c
+        requeued += 1
+        return { ...c, status: 'queued', err: 'interrupted before completion — re-queued' }
       })
-      // Re-import observability (v4): every module incarnation counts itself.
-      // `playing` is forced false by design (restart-safe), so without this a
-      // reload looked like an idle queue with orphaned cards — the incident
-      // that motivated it. resumeHint makes the state visible in the UI; the
-      // stored diagnostics make the next occurrence diagnosable.
-      const inFlight = cards.filter((c) => ['running', 'review-wait'].includes(c.status)).length
+      const pending = cards.filter((c) => ['running', 'review-wait', 'needs-verification'].includes(c.status)).length
       const queuedN = cards.filter((c) => c.status === 'queued').length
-      const prevInfo = (s && s.hydrate) || null
-      const info = { n: (prevInfo ? prevInfo.n : 0) + 1, at: Date.now(), inFlight, requeued }
-      if (queuedN + inFlight > 0) {
-        console.info('[prompt-queue] hydrate #' + info.n + ' — restored ' + cards.length + ' cards ('
-          + queuedN + ' queued, ' + inFlight + ' re-attached, ' + requeued + ' re-queued); playing forced false by design — press Play to resume')
-      }
-      set({ cards, playing: false, hydrated: true, hydrateInfo: info, resumeHint: queuedN + inFlight > 0 ? info : null })
-      // resume re-attached cards through the same wait machinery (per-card
-      // timers, so no clash with a later Play)
-      cards.forEach((c) => {
+      const info = { n: (s.hydrate?.n || 0) + 1, at: Date.now(), inFlight: pending, requeued }
+      set({ cards, playing: false, hydrated: true, hydrateInfo: info, resumeHint: queuedN + pending > 0 ? info : null })
+      for (const c of cards) {
         if (c.status === 'running') {
-          waitTurn(c.id, c.sid).then((ok) => {
-            const cur = card(c.id)
-            if (!cur || cur.status !== 'running') return
-            if (!ok) { patchCard(c.id, { status: 'failed', err: `turn stall: no completion after ${Math.round(TURN_STALL_MS / 3600000)}h (session left open)`, ts: Date.now() }); return }
-            patchCard(c.id, { status: 'review-wait', reviewWaitSince: Date.now(), ts: Date.now() })
-            waitReview(c.id).then(() => {
-              const cur2 = card(c.id)
-              if (cur2 && cur2.status === 'review-wait') patchCard(c.id, { status: 'done', doneAt: Date.now() })
-            })
-          })
+          void waitTurn(c.id).then((outcome) => finishTurn(c.id, outcome))
         } else if (c.status === 'review-wait') {
-          waitReview(c.id).then(() => {
-            const cur = card(c.id)
-            if (cur && cur.status === 'review-wait') patchCard(c.id, { status: 'done', doneAt: Date.now() })
-          })
+          void finishReview(c.id)
         }
-      })
+      }
     } else {
       set({ hydrated: true })
     }
   } catch {
-    set({ hydrated: true }) // fail-open: empty queue
+    set({ hydrated: true })
   }
 }
 
@@ -1379,36 +1455,24 @@ let eventOff = null
 function ensureWired() {
   if (eventOff) return
   eventOff = host.onEvent('message.complete', (ev) => {
-    const sid = ev && ev.session_id
-    if (!sid) return
-    const c = state.cards.find((x) => x.sid === sid && (x.status === 'running' || x.status === 'launching'))
-    if (!c) return
-    // Prompt queued behind the target's in-flight turn: THAT turn's
-    // completion is not ours — flip to 'gap' and wait for the drain.
-    // (If a completion arrives in 'gap', it's the drained turn's — a fast
-    // turn that finished before the poll saw busy=true — so let it promote.)
-    const q = queuedBehind.get(c.id)
-    if (q && q.phase === 'inflight') {
-      q.phase = 'gap'
-      q.idleSince = null
-      return
+    const c = state.cards.find((x) => x.sid === ev?.session_id && x.status === 'running' && x.attempt)
+    if (!c || !onGatewayOwner(c.attempt.owner)) return
+    const legacy = legacyCompletions.get(c.id)
+    if (legacy?.acceptsEvents && ev.payload?.paused !== true && !legacy.outcome) {
+      const status = ev.payload?.status
+      legacy.outcome = status === 'error' || status === 'interrupted'
+        ? { failed: ev.payload.error || 'Hermes reports this turn was ' + status + '.' }
+        : { completed: true }
     }
-    queuedBehind.delete(c.id)
-    // let the commit settle, then promote if the watchdog hasn't beaten us
-    setTimeout(() => {
-      const c2 = card(c.id)
-      if (c2 && (c2.status === 'running' || c2.status === 'launching') && !isBusy(sid)) {
-        patchCard(c2.id, { status: 'review-wait', reviewWaitSince: Date.now(), ts: Date.now() })
-      }
-    }, 2500)
+    // For an identified submission, even an unrelated completion only prompts a receipt read.
+    void turnTimers.get(c.id)?.check()
   })
 }
 function teardownWired() {
   if (eventOff) { try { eventOff() } catch { /* */ } eventOff = null }
-  turnTimers.forEach((t) => { clearInterval(t.interval); clearTimeout(t.timeout) })
-  turnTimers.clear()
-  reviewTimers.forEach((t) => clearInterval(t))
-  reviewTimers.clear()
+  turnTimers.forEach((wait) => wait.finish(null))
+  reviewTimers.forEach((wait) => wait.finish(false))
+  legacyCompletions.clear()
 }
 
 // ── UI ──────────────────────────────────────────────────────────────────────
@@ -1416,6 +1480,7 @@ const STATUS_META = {
   queued: { color: 'var(--ui-text-tertiary)', label: 'Queued' },
   launching: { color: 'var(--ui-text-secondary)', label: 'Launching' },
   running: { color: 'var(--ui-accent)', label: 'Running' },
+  'needs-verification': { color: 'var(--ui-text-secondary)', label: 'Needs verification' },
   'review-wait': { color: 'var(--ui-accent)', label: 'Waiting for background review' },
   done: { color: 'var(--ui-text-tertiary)', label: 'Done' },
   skipped: { color: 'var(--ui-text-tertiary)', label: 'Skipped' },
@@ -2050,7 +2115,9 @@ function CardRow({ c, now, reorderable, onDragStart, onDropOn }) {
   const [draft, setDraft] = useState('')
   const meta = STATUS_META[c.status] || STATUS_META.queued
   const live = ['launching', 'running', 'review-wait'].includes(c.status)
-  const canDrag = reorderable && !live
+  const unverified = c.status === 'needs-verification'
+  const editable = !live && !unverified
+  const canDrag = reorderable && editable
   let status = meta.label
   if (c.status === 'review-wait') {
     status = c.holdingReview ? 'Review verification unavailable' : 'Waiting for background review'
@@ -2078,18 +2145,21 @@ function CardRow({ c, now, reorderable, onDragStart, onDropOn }) {
           canDrag ? jsx('span', { className: 'pq-grip', 'aria-hidden': true, children: '⋮⋮' }) : null,
           jsx('span', { className: 'pq-card-title pq-ellipsis', title: c.text, children: c.title }),
           c.stored && !live ? action('Open session', 'link-external', () => openCardSession(c)) : null,
-          !live && !editing ? action('Edit prompt', 'edit', () => { setDraft(c.text); setEditing(true) }) : null,
+          editable && !editing ? action('Edit prompt', 'edit', () => { setDraft(c.text); setEditing(true) }) : null,
           c.status === 'review-wait'
             ? action('Force done', 'check', () => forceDoneCard(c.id), 'Force done when the turn has finished and the review gate is stuck')
             : null,
           c.status === 'failed' ? action('Retry', 'refresh', () => retryCard(c.id)) : null,
+          unverified && (c.attempt?.admissionId || c.attempt?.durable)
+            ? action('Check turn status', 'refresh', () => void checkCardStatus(c.id))
+            : null,
           !live ? jsx(CardActionsMenu, { c }) : null,
         ],
       }),
       jsxs('div', {
         className: 'pq-card-line',
         children: [
-          jsx(CardDestination, { c, editable: !live }),
+          jsx(CardDestination, { c, editable }),
           jsxs('span', {
             className: 'pq-card-status', style: { color: meta.color },
             children: [
@@ -2113,7 +2183,7 @@ function CardRow({ c, now, reorderable, onDragStart, onDropOn }) {
             rows: 2,
             className: 'pq-card-editor',
           })
-        : c.status === 'failed'
+        : c.status === 'failed' || ((unverified || c.status === 'review-wait') && c.err)
           ? jsx('div', { className: 'pq-card-error', children: c.err || 'Unknown error' })
           : null,
     ],
@@ -2169,7 +2239,9 @@ function Board({ page = false }) {
     setDraft('')
   }
 
-  const status = q.playing && q.modelBusy
+  const needsVerification = tabCards.queue.some((c) => c.status === 'needs-verification')
+  const status = needsVerification ? 'Check the card marked Needs verification before starting the queue.'
+    : q.playing && q.modelBusy
     ? (q.modelBusyReason === 'compaction' ? 'Waiting for compaction' : 'Waiting for model')
     : q.resumeHint ? 'Queue restored. Press Start queue to resume.' : ''
 
@@ -2188,6 +2260,7 @@ function Board({ page = false }) {
           }) : null,
           jsx(Button, {
             type: 'button', variant: q.playing ? 'outline' : 'default', size: page ? 'sm' : 'xs',
+            disabled: !q.playing && needsVerification,
             onClick: q.playing ? pause : play,
             children: q.playing ? 'Pause queue' : 'Start queue',
           }),
@@ -2346,7 +2419,11 @@ function Chip() {
   let label
   let color
   const restored = !q.playing && q.resumeHint && (queued + active > 0)
-  if (q.playing && q.modelBusy) {
+  const unverified = q.cards.some((c) => c.status === 'needs-verification')
+  if (unverified) {
+    label = 'queue · needs verification'
+    color = 'var(--ui-text-secondary)'
+  } else if (q.playing && q.modelBusy) {
     label = q.modelBusyReason === 'compaction' ? 'queue · waiting for compaction' : 'queue · waiting for model'
     color = 'var(--ui-accent)'
   } else if (q.playing) {
@@ -2365,7 +2442,8 @@ function Chip() {
     color = 'var(--ui-text-tertiary)'
   }
   return jsxs(Tip, {
-    label: q.playing && q.modelBusy
+    label: unverified ? 'Open Prompt Queue to check the unresolved turn before continuing.'
+      : q.playing && q.modelBusy
       ? (q.modelBusyReason === 'compaction'
         ? 'Context compression is holding the model slot (a session is summarizing its own middle — ~4–8 min on this box). The queue holds the next prompt until it commits — plus any background review.'
         : 'A session is still using the model (your follow-ups, other surfaces, or a card\'s sub-agents). The queue holds the next prompt until it — and any background review — is fully done.')
@@ -2434,8 +2512,12 @@ function EnqueueChip({ prompt, dedupeKey, streaming }) {
 // names; not part of the plugin contract, never touched by the UI.
 export const __test = {
   addCard,
+  checkCardStatus,
+  forceDoneCard,
+  pause,
   play,
   retryCard,
+  runCard,
   parseSessionTarget,
   reviewCleared,
   freshCompaction,

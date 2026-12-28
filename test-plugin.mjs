@@ -202,6 +202,66 @@ assert.equal(st.cards[0].status, 'queued', 'orphaned running card re-queues, nev
 assert.match(st.cards[0].err || '', /re-queued/)
 assert.ok(st.resumeHint && st.resumeHint.n === 1, 'resume hint visible with incarnation count')
 
+// ── 5. scheduling: work arriving after a started queue has gone idle (#3) ──
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+async function waitFor(predicate, message) {
+  const deadline = Date.now() + 8000
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await sleep(20)
+  }
+  assert.fail(message)
+}
+
+async function restorePausedQueue(cards) {
+  t.getState().hydrated = false
+  stored.set('prompt-queue-state-v1', { v: 4, cards, playing: false })
+  await t.hydrate()
+}
+
+const baseRequest = host.request
+const submissions = []
+let activeReads = 0
+let creates = 0
+host.request = async (method, params) => {
+  if (method === 'session.active_list') activeReads++
+  if (method === 'session.create') {
+    creates++
+    if (creates === 1) return {} // fail this dispatch so the queue drains back to idle
+    return { session_id: 'queue-test', stored_session_id: 'queue-test' }
+  }
+  if (method === 'prompt.submit') {
+    submissions.push(params.text)
+    return { status: 'streaming' }
+  }
+  return baseRequest(method, params)
+}
+
+await restorePausedQueue([{ id: 'failed', text: 'Retry later', title: 'Retry later', status: 'failed', ts: 1 }])
+t.retryCard('failed')
+t.addCard('Add while paused')
+await sleep(150)
+assert.deepEqual(t.getState().cards.map((c) => c.status), ['queued', 'queued'])
+assert.equal(activeReads, 0, 'adding or retrying while paused does not wake the runner')
+
+await restorePausedQueue([])
+t.play()
+await sleep(150) // let Start's initial pump find a genuinely empty queue
+assert.equal(t.getState().playing, true)
+assert.equal(activeReads, 0, 'an empty queue stays idle while started')
+t.addCard('Prompt added after Start')
+await waitFor(() => t.getState().cards[0]?.status === 'failed', 'adding to an idle, started queue wakes dispatch')
+const failedCard = t.getState().cards[0]
+assert.equal(creates, 1)
+assert.match(failedCard.err, /session.create returned no id/)
+
+await sleep(300) // let the drain's follow-up pump find no queued work again
+t.retryCard(failedCard.id)
+t.addCard('Prompt behind the retry')
+await waitFor(() => submissions.length > 0, 'retrying in an idle, started queue wakes dispatch')
+assert.deepEqual(submissions, ['Prompt added after Start'], 'only the first queued prompt is dispatched')
+assert.equal(t.getState().cards[1].status, 'queued', 'the next prompt waits for the running card')
+
 dispose()
-console.log('Prompt Queue smoke test passed (UI contributions, review and compaction gates, picker order, hydration)')
+console.log('Prompt Queue smoke test passed (UI contributions, review and compaction gates, picker order, hydration, idle queue scheduling)')
 process.exit(0)

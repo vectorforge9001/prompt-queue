@@ -1212,6 +1212,8 @@ function addCard(text, target, targetTitle, titleOverride) {
       projectName: (target || '').startsWith(NEW_PROJECT_PREFIX) ? (targetTitle || null) : null,
     }],
   })
+  // Start's pump goes idle when the queue is empty. New work wakes it up.
+  void pump()
 }
 function removeCard(id) {
   const c = card(id)
@@ -1262,7 +1264,7 @@ function openCardSession(c) {
 }
 function retryCard(id) {
   patchCard(id, { status: 'queued', err: null, sid: null, stored: null, ts: Date.now() })
-  if (!state.playing) setTimeout(pump, 50)
+  void pump()
 }
 // Manual escape hatch for a wedged 'review-wait' card (lost gate timer, a
 // review that never logged completion, a mis-parsed marker). The work is
@@ -2413,6 +2415,9 @@ function EnqueueChip({ prompt, dedupeKey, streaming }) {
 // Test-only exports (smoke/regression suite — test-plugin.mjs). Leading-underscore
 // names; not part of the plugin contract, never touched by the UI.
 export const __test = {
+  addCard,
+  play,
+  retryCard,
   reviewCleared,
   freshCompaction,
   refreshSessionList,

@@ -183,6 +183,14 @@ assert.deepEqual(
   ['s-older-active', 's-newer'],
   'gateway (last-activity) order preserved; no-reply rows filtered')
 
+const localSessionId = 'local-' + 'a'.repeat(64)
+assert.equal(t.parseSessionTarget(` ${localSessionId} `), localSessionId, 'pasted modern IDs are trimmed and preserved')
+assert.equal(t.parseSessionTarget('20261013_200034_50dc0c'), '20261013_200034_50dc0c', 'legacy IDs still work')
+assert.equal(t.parseSessionTarget('ssh:lab:session-42'), 'ssh:lab:session-42', 'prefixed IDs are passed through')
+for (const invalid of ['', 'two ids', 'id\u0000value', 'new', 'bot:default', 'project:example']) {
+  assert.equal(t.parseSessionTarget(invalid), null, 'pasting an invalid ID cannot change the target mode')
+}
+
 // ── 4. hydration: v3 payload (no `hydrate` field) survives a reload ─────────
 // A v3 payload predates re-import diagnostics; absence must be treated as the
 // first incarnation, playing forced false, and a running card with no live

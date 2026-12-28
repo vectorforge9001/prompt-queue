@@ -1758,6 +1758,11 @@ function IngestMenu() {
 }
 
 // ── C1 UI: target picker ────────────────────────────────────────────────────
+function parseSessionTarget(input) {
+  const id = input.trim()
+  return modeOf(id) === 'session' && !/[\s\p{Cc}]/u.test(id) ? id : null
+}
+
 // The composer uses anchored menus. In a card popover the same choices are
 // laid out inline so the scrollable queue cannot clip them.
 // Sections (Phase 2 modes): New session / Projects (existing + "New project…"
@@ -1937,7 +1942,19 @@ function TargetPicker({ value, inline = false, onSelect }) {
         jsx('div', { style: noteStyle, children: 'Most recently active sessions (top ' + PICKER_SHOW + '). Hidden/internal ones are excluded — paste any ID below.' }),
         jsxs('div', { style: { display: 'flex', gap: '4px', padding: '6px 7px', borderTop: '1px solid var(--ui-stroke-secondary)' }, children: [
           jsx('input', { value: manual, onChange: (e) => { setManual(e.target.value); setManualErr('') }, placeholder: '\u2026or paste a session ID', style: { ...inputBase, flex: 1, minWidth: 0, borderColor: manualErr ? 'var(--ui-text-secondary)' : undefined } }),
-          jsx('button', { type: 'button', onClick: () => { const idm = manual.trim(); if (!/^\d{8}_\d{6}_[0-9a-f]{6}$/i.test(idm)) { setManualErr('expected YYYYMMDD_HHMMSS_hex6'); return } pick(idm, idm) }, style: { border: '1px solid var(--ui-stroke-secondary)', background: 'transparent', color: 'var(--ui-text-secondary)', fontSize: '0.65rem', borderRadius: '4px', padding: '3px 7px', cursor: 'pointer' }, children: 'Set' }),
+          jsx('button', {
+            type: 'button',
+            onClick: () => {
+              const id = parseSessionTarget(manual)
+              if (id === null) {
+                setManualErr('Paste a session ID with no spaces, such as local-… or 20261013_200034_50dc0c.')
+                return
+              }
+              pick(id, id)
+            },
+            style: { border: '1px solid var(--ui-stroke-secondary)', background: 'transparent', color: 'var(--ui-text-secondary)', fontSize: '0.65rem', borderRadius: '4px', padding: '3px 7px', cursor: 'pointer' },
+            children: 'Set',
+          }),
         ] }),
         manualErr ? jsx('div', { style: { padding: '0 9px 6px', fontSize: '0.625rem', color: 'var(--ui-text-secondary)' }, children: manualErr }) : null,
       ] })
@@ -2419,6 +2436,7 @@ export const __test = {
   addCard,
   play,
   retryCard,
+  parseSessionTarget,
   reviewCleared,
   freshCompaction,
   refreshSessionList,

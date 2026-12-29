@@ -93,6 +93,7 @@ const REVIEW_SPAWN_GRACE_MS = 30000 // reviews fork AFTER the turn ends; wait th
 const REVIEW_STALL_MS = 3 * 60 * 60 * 1000
 const CLOSE_AFTER_DONE_MS = 3000
 const SUBMIT_RETRIES = 3
+const QUEUE_CALL_TIMEOUT_MS = 15000
 const GLOBAL_POLL_MS = 4000 // cadence for the process-wide "any session working" gate
 const RE_START = /(^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+.*OpenAI client created.*thread=bg-review:(\d+)/
 const RE_DONE = /(^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+.*(Background review complete|Background memory\/skill review failed)/
@@ -109,6 +110,11 @@ const RE_DONE = /(^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+.*(Background review 
 //   so it's not offered here.
 // Persisted under a separate storage key so settings survive restarts.
 const SETTINGS_KEY = 'prompt-queue-settings-v1'
+const MODEL_WAIT_LABEL = {
+  gateway: 'Waiting for Hermes to verify model availability',
+  compaction: 'Waiting for compaction',
+  model: 'Waiting for model',
+}
 let settings = { modelSuggested: 'ask', gateFailOpen: false, defaultMode: 'new' }
 const settingsSubs = new Set()
 function useSettings() {
@@ -119,10 +125,11 @@ function useSettings() {
   )
 }
 async function loadSettings() {
+  const ctx = engineCtx
   try {
-    if (engineCtx && engineCtx.storage) {
-      const s = await engineCtx.storage.get(SETTINGS_KEY)
-      if (s && typeof s === 'object') {
+    if (ctx?.storage) {
+      const s = await withQueueDeadline(() => ctx.storage.get(SETTINGS_KEY), 'Loading queue settings')
+      if (engineCtx === ctx && s && typeof s === 'object') {
         settings = {
           modelSuggested: s.modelSuggested === 'auto' ? 'auto' : 'ask',
           gateFailOpen: s.gateFailOpen === true,
@@ -166,6 +173,26 @@ function isBusy(sid) {
 }
 function errMsg(e) {
   return (e && (e.message || e.error || e.code)) ? String(e.message || e.error || e.code) : String(e)
+}
+
+// A gateway call can outlive the queue's wait for it. Its late result must
+// never resume an abandoned dispatch or count as a new submission.
+class QueueCallTimeout extends Error {}
+
+async function withQueueDeadline(call, label) {
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new QueueCallTimeout(label + ' timed out')), QUEUE_CALL_TIMEOUT_MS)
+  })
+  try {
+    return await Promise.race([call(), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function queueRequest(method, params) {
+  return withQueueDeadline(() => host.request(method, params), method)
 }
 
 // ── module-scoped store (survives pane remounts + hot reload) ───────────────
@@ -455,7 +482,8 @@ async function suggestFromMd(text) {
 }
 // ── review gate ─────────────────────────────────────────────────────────────
 async function reviewState() {
-  const res = await host.logs({ file: 'agent', lines: 1000, search: 'bg-review' })
+  const res = await withQueueDeadline(
+    () => host.logs({ file: 'agent', lines: 1000, search: 'bg-review' }), 'Reading review logs')
   const lines = ((res && (res.lines || res.data || res.logs)) || []).map(lineText)
   let spawn = null
   let done = null
@@ -502,11 +530,10 @@ async function reviewCleared() {
 // another session used to slip past the queue.
 async function anySessionWorking() {
   try {
-    const res = await host.request('session.active_list', {})
-    const rows = (res && res.sessions) || []
-    return rows.some((s) => s.status === 'working' || s.status === 'starting' || s.status === 'waiting')
+    const res = await queueRequest('session.active_list', {})
+    return res.sessions.some((s) => s.status === 'working' || s.status === 'starting' || s.status === 'waiting')
   } catch {
-    return false // RPC blip: one 4s cycle of fail-open, next cycle re-checks
+    return null // Model availability is unknown until Hermes answers.
   }
 }
 
@@ -535,7 +562,8 @@ function compLineTs(text) {
 // a log-read failure during a real compaction must not release the lane.
 async function freshCompaction() {
   try {
-    const c = await host.logs({ file: 'agent', lines: 3000, search: 'context compression' })
+    const c = await withQueueDeadline(
+      () => host.logs({ file: 'agent', lines: 3000, search: 'context compression' }), 'Reading compaction logs')
     const lines = (c && (c.lines || c.data || c.logs)) || []
     let start = null
     let end = null
@@ -551,46 +579,43 @@ async function freshCompaction() {
     const running = end == null || start > end
     return { active: running && Date.now() - start < COMP_STALE_MS }
   } catch {
-    return { active: !settings.gateFailOpen }
+    return { active: !settings.gateFailOpen, unavailable: true }
   }
 }
 
-// Resolves 'free' after two consecutive clear readings (kills single-blip
-// false-clears), 'paused' if the queue stops playing while waiting.
-function waitForModelFree() {
+// Wait for each poll's result or deadline before starting the next. Pause
+// releases the check immediately, even if an SDK request is still pending.
+function waitForModelFree(slot, clearStreak = 0) {
   return new Promise((resolve) => {
-    let clearStreak = 0
-    let stopped = false
-    let interval = null
-    const check = async () => {
-      if (stopped) return
-      let busy = await anySessionWorking()
-      let reason = null
-      if (!busy) {
-        // Mid-turn compaction already shows as 'working' above; this catches the
-        // idle-resume path where the session reads idle while the slot is held.
-        const comp = await freshCompaction()
-        if (comp.active) { busy = true; reason = 'compaction' }
-      }
-      if (stopped) return
-      set({ modelBusy: busy, modelBusyReason: reason })
-      if (!state.playing) {
-        stopped = true
-        if (interval) clearInterval(interval)
-        set({ modelBusy: false, modelBusyReason: null })
-        resolve('paused')
-        return
-      }
-      if (busy) clearStreak = 0
-      else if (++clearStreak >= 2) {
-        stopped = true
-        if (interval) clearInterval(interval)
-        set({ modelBusy: false, modelBusyReason: null })
-        resolve('free')
-      }
+    let settled = false
+    let timer
+    const finish = (free) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      slot.cancelWait = null
+      if (engineCtx) set({ modelBusy: false, modelBusyReason: null })
+      resolve(free)
     }
-    check() // immediately — a just-freed model shouldn't wait a full cycle
-    interval = setInterval(check, GLOBAL_POLL_MS)
+    slot.cancelWait = () => finish(false)
+    const check = async () => {
+      if (settled) return
+      const working = await anySessionWorking()
+      if (settled) return
+      if (!onGatewayOwner(slot.owner)) return finish(false)
+      let reason = working === null ? 'gateway' : working ? 'model' : null
+      if (working === false) {
+        const comp = await freshCompaction()
+        if (settled) return
+        if (!onGatewayOwner(slot.owner)) return finish(false)
+        if (comp.active) reason = comp.unavailable ? 'gateway' : 'compaction'
+      }
+      if (reason) clearStreak = 0
+      else if (++clearStreak >= 2) return finish(true)
+      set({ modelBusy: reason !== null, modelBusyReason: reason })
+      timer = setTimeout(check, GLOBAL_POLL_MS)
+    }
+    void check()
   })
 }
 
@@ -648,13 +673,13 @@ const CANONICAL_CHAT_TITLE = 'Bot Chat'
 let projectCache = { at: 0, list: [] }
 const PROJECT_LIST_REFRESH_MS = 30000
 
-async function refreshProjectList(force) {
+async function refreshProjectList(force, request) {
   const now = Date.now()
   if (!force && projectCache.list.length && now - projectCache.at < PROJECT_LIST_REFRESH_MS) {
     return projectCache.list
   }
   try {
-    const res = await host.request('projects.list', {})
+    const res = await (request || queueRequest)('projects.list', {})
     const rows = (res && res.projects) || []
     projectCache = {
       at: now,
@@ -663,7 +688,8 @@ async function refreshProjectList(force) {
         .map((p) => ({ id: p.id, name: p.name, path: p.primary_path || (p.folders && p.folders[0] && p.folders[0].path) || '' }))
         .sort((a, b) => (a.name || '').localeCompare(b.name || '')),
     }
-  } catch {
+  } catch (e) {
+    if (request) throw e
     /* keep the stale cache (or empty) — fail-open, like the session picker */
   }
   return projectCache.list
@@ -729,13 +755,13 @@ function defaultTarget() {
 let profileCache = { at: 0, list: [] }
 const PROFILE_LIST_REFRESH_MS = 30000
 
-async function refreshProfileList(force) {
+async function refreshProfileList(force, request) {
   const now = Date.now()
   if (!force && profileCache.list.length && now - profileCache.at < PROFILE_LIST_REFRESH_MS) {
     return profileCache.list
   }
   try {
-    const res = await host.request('profiles.list', {})
+    const res = await (request || queueRequest)('profiles.list', {})
     const rows = (res && res.profiles) || []
     profileCache = {
       at: now,
@@ -755,7 +781,8 @@ async function refreshProfileList(force) {
           return String(a.name).localeCompare(String(b.name))
         }),
     }
-  } catch {
+  } catch (e) {
+    if (request) throw e
     /* keep the stale cache (or empty) — fail-open, like the other pickers */
   }
   return profileCache.list
@@ -776,14 +803,14 @@ async function refreshProfileList(force) {
 // re-lookup inside this call is what prevents the fork; if session.title hits
 // "already in use" we adopt the winner instead of forking).
 // Returns { sid (stored key), profile, isNew } or throws.
-async function resolveBotMode(profileName) {
+async function resolveBotMode(profileName, request) {
   const p = String(profileName || '').trim()
   if (!p) throw new Error('bot target has no profile name')
 
   // 1 — consult the registry on the bot's own source (profile param).
   let listRes
   try {
-    listRes = await host.request('session.list', { profile: p, title: CANONICAL_CHAT_TITLE, include_hidden: true })
+    listRes = await request('session.list', { profile: p, title: CANONICAL_CHAT_TITLE, include_hidden: true })
   } catch (e) {
     throw new Error(`could not check ${p}'s Bot Chat registry (${errMsg(e)}) — not starting a new chat`)
   }
@@ -803,7 +830,7 @@ async function resolveBotMode(profileName) {
   // answer empty while the real chat still holds the canonical title. When
   // the roster says this profile HAS a canonical row, that's unconfirmed
   // absence: fail closed (retry) instead of minting a fork.
-  const roster = await refreshProfileList(true)
+  const roster = await refreshProfileList(true, request)
   const row = roster.find((x) => x.name === p)
   if (row && row.canonical && row.canonical.id) {
     throw new Error(`could not confirm ${p}'s Bot Chat registry — not starting a new chat (retry in a moment)`)
@@ -812,7 +839,7 @@ async function resolveBotMode(profileName) {
   // 2 — confirmed absence: create the ONE forever chat, born hidden.
   let created
   try {
-    created = await host.request('session.create', {
+    created = await request('session.create', {
       profile: p,
       title: CANONICAL_CHAT_TITLE,
       hidden: true,
@@ -832,9 +859,10 @@ async function resolveBotMode(profileName) {
   let titled = false
   if (runtime) {
     try {
-      await host.request('session.title', { session_id: runtime, title: CANONICAL_CHAT_TITLE })
+      await request('session.title', { session_id: runtime, title: CANONICAL_CHAT_TITLE })
       titled = true
     } catch (e) {
+      if (e instanceof QueueCallTimeout) throw e
       // ADOPT-BEFORE-MINT: a title-uniqueness rejection means another writer
       // took the canonical title between our registry miss and this write —
       // re-consult and adopt the winner, never fork. If the re-consult STILL
@@ -843,7 +871,7 @@ async function resolveBotMode(profileName) {
       // chat and be invisible). Other title errors fall through: old
       // gateways without the eager write persist the row on the first prompt.
       if (/already in use/i.test(String((e && e.message) || e))) {
-        const again = await host.request('session.list', { profile: p, title: CANONICAL_CHAT_TITLE, include_hidden: true })
+        const again = await request('session.list', { profile: p, title: CANONICAL_CHAT_TITLE, include_hidden: true })
         const winner = ((again && again.sessions) || []).find((r) => String(r.title) === CANONICAL_CHAT_TITLE || String(r.root_title) === CANONICAL_CHAT_TITLE)
         if (winner && winner.id) return { sid: winner.resolved_id || winner.id, profile: p, isNew: false }
         throw new Error(`could not confirm ${p}'s Bot Chat registry after a title conflict — not continuing (retry in a moment)`)
@@ -869,7 +897,7 @@ async function resolveBotMode(profileName) {
 // session (optionally with cwd); kind 'existing' → runCard resumes the given
 // key. Unresolvable targets THROW a user-readable error; runCard fails the
 // card with it (a failed resolution must never look like a stuck card).
-async function resolveTarget(c) {
+async function resolveTarget(c, request, ctx) {
   const target = c.target || 'new'
   switch (modeOf(target)) {
     case 'new':
@@ -878,7 +906,7 @@ async function resolveTarget(c) {
       // Phase-1 logic: 'project:<id>' → existing project's cwd;
       // 'project:new:<path>' → idempotent projects.create, then re-anchor.
       const ref = projectOf(target)
-      const list = await refreshProjectList(true)
+      const list = await refreshProjectList(true, request)
       if (ref.id) {
         const proj = list.find((p) => p.id === ref.id)
         if (!proj) throw new Error(`project "${c.targetTitle || ref.id}" not found — it may have been deleted/archived, or the card's target is stale. Re-point it in the 🎯 target picker (or add a new project) and retry.`)
@@ -896,7 +924,7 @@ async function resolveTarget(c) {
       let createdProj = dupe || null
       if (!createdProj) {
         try {
-          const res = await host.request('projects.create', { name, primary_path: rawPath, folders: [rawPath] })
+          const res = await request('projects.create', { name, primary_path: rawPath, folders: [rawPath] })
           createdProj = res && res.project
         } catch (e) {
           throw new Error('projects.create: ' + errMsg(e))
@@ -905,12 +933,14 @@ async function resolveTarget(c) {
       }
       // Anchor the card to the REAL project (id + resolved primary path) so a
       // retry — or a second card re-pointed at it — doesn't re-create.
-      patchCard(c.id, { target: PROJECT_TARGET_PREFIX + createdProj.id, targetTitle: createdProj.name, projectName: name })
+      if (engineCtx === ctx) {
+        patchCard(c.id, { target: PROJECT_TARGET_PREFIX + createdProj.id, targetTitle: createdProj.name, projectName: name })
+      }
       return { kind: 'new', createCwd: createdProj.primary_path || rawPath }
     }
     case 'bot': {
       const profileName = String(target.slice(BOT_TARGET_PREFIX.length)).trim()
-      const r = await resolveBotMode(profileName)
+      const r = await resolveBotMode(profileName, request)
       // stored stays NULL: the resolved row (possibly a compression-lineage
       // tip) is a live handle, not identity — pinning it would recreate the
       // id-pointer failure class. Re-runs re-resolve by NAME.
@@ -927,7 +957,7 @@ async function resolveTarget(c) {
 }
 
 // ── engine ──────────────────────────────────────────────────────────────────
-let inFlight = 0
+let activePump = null
 const turnTimers = new Map()
 const reviewTimers = new Map()
 const legacyCompletions = new Map()
@@ -944,9 +974,13 @@ function onGatewayOwner(owner) {
   return current.connectionId === owner.connectionId && current.profile === owner.profile
 }
 
-async function requestForOwner(owner, method, params) {
+async function requestForOwner(owner, method, params, ctx = engineCtx) {
+  if (!ctx || engineCtx !== ctx) throw new Error('Prompt Queue was unloaded.')
   if (!onGatewayOwner(owner)) throw new Error('Return to the gateway and profile that received this prompt.')
-  return host.request(method, params)
+  const result = await queueRequest(method, params)
+  if (engineCtx !== ctx) throw new Error('Prompt Queue was unloaded.')
+  if (!onGatewayOwner(owner)) throw new Error('Return to the gateway and profile that received this prompt.')
+  return result
 }
 
 function requestForAttempt(c, method, params = {}) {
@@ -957,15 +991,16 @@ function requestForAttempt(c, method, params = {}) {
   })
 }
 
-async function submitWithRetry(c) {
+async function submitWithRetry(c, ctx) {
   const { attempt } = c
   const params = { text: c.text, ...(attempt.durable ? { submission_id: attempt.submissionId } : {}) }
   const limit = attempt.durable ? SUBMIT_RETRIES : 1
   for (let i = 0; i < limit; i++) {
-    if (!engineCtx) return {}
+    if (engineCtx !== ctx) return {}
     try {
       return { receipt: await requestForAttempt(c, 'prompt.submit', params) }
     } catch (e) {
+      if (engineCtx !== ctx) return {}
       const refused = e?.data?.admitted === false || e?.code === 4000
       if (refused || i + 1 === limit || !onGatewayOwner(attempt.owner)) {
         return { error: errMsg(e), refused: refused && i === 0 }
@@ -976,21 +1011,25 @@ async function submitWithRetry(c) {
 }
 
 async function pump() {
-  if (!engineCtx || inFlight > 0 || !state.playing || state.cards.some((c) =>
+  if (!engineCtx || activePump || !state.playing || state.cards.some((c) =>
     c.status === 'running' || c.status === 'review-wait' || c.status === 'needs-verification')) return
   const next = state.cards.find((c) => c.status === 'queued')
-  if (!next) { set({ modelBusy: false }); return }
-  inFlight++
+  if (!next) { set({ modelBusy: false, modelBusyReason: null }); return }
+  const slot = { cancelWait: null, owner: gatewayOwner() }
+  activePump = slot
   try {
     // GLOBAL GATE: hold while ANY live session is working/starting/queued
     // (user follow-ups, other surfaces, a card's own sub-agents) — the
     // model is single-slot, and this is what a follow-up in another
     // session used to slip past (per-card waitTurn only watched its own
     // session).
-    const verdict = await waitForModelFree()
-    if (verdict === 'paused' || !state.playing) return
+    if (!await waitForModelFree(slot) || activePump !== slot || !state.playing) return
+    // Recheck just before launch. If a session has started since the gate
+    // cleared, wait for two clean readings again.
+    if (!await waitForModelFree(slot, 1) || activePump !== slot || !state.playing) return
     await runCard(next.id)
   } catch (e) {
+    if (activePump !== slot) return
     const status = card(next.id)?.status
     if (status === 'running') {
       await finishTurn(next.id, { unverified: 'Could not verify this turn. ' + errMsg(e) })
@@ -998,46 +1037,45 @@ async function pump() {
       patchCard(next.id, { status: 'failed', err: 'engine: ' + errMsg(e), ts: Date.now() })
     }
   } finally {
-    inFlight--
-    if (engineCtx && state.playing) setTimeout(pump, 250)
+    if (activePump === slot) {
+      activePump = null
+      if (engineCtx && state.playing) setTimeout(pump, 250)
+    }
   }
 }
 
 async function runCard(id) {
   const c = card(id)
-  if (!c) return
+  const ctx = engineCtx
+  if (!ctx || c?.status !== 'queued') return
   const owner = gatewayOwner()
+  const request = (method, params) => requestForOwner(owner, method, params, ctx)
 
   // 1 — attach to the target: a NEW session, or an EXISTING one (C1).
-  // Final pre-launch check: the global gate again, so a review that forked
-  // after the per-card spawn grace closed still holds the next card.
-  const pre = await anySessionWorking()
-  if (pre) {
-    const v2 = await waitForModelFree()
-    if (v2 === 'paused') return
-  }
   patchCard(id, { status: 'launching', ts: Date.now(), err: null, queuedBehind: false })
   // Mode framework (Phase 2): card.target is a MODE STRING — resolve it to
   // session params now. A resolution failure fails the card with a readable
   // error; it must never wedge (the Phase-1 "stuck card" class).
   let plan
   try {
-    plan = await resolveTarget(card(id))
+    plan = await resolveTarget(c, request, ctx)
   } catch (e) {
-    patchCard(id, { status: 'failed', err: errMsg(e), ts: Date.now() })
+    if (engineCtx === ctx) patchCard(id, { status: 'failed', err: errMsg(e), ts: Date.now() })
     return
   }
+  if (engineCtx !== ctx) return
   let sid
   let stored
   let session
   if (plan.kind === 'new') {
     let created
     try {
-      created = await requestForOwner(owner, 'session.create', { title: c.title, ...(plan.createCwd ? { cwd: plan.createCwd } : {}) })
+      created = await request('session.create', { title: c.title, ...(plan.createCwd ? { cwd: plan.createCwd } : {}) })
     } catch (e) {
-      patchCard(id, { status: 'failed', err: 'session.create: ' + errMsg(e), ts: Date.now() })
+      if (engineCtx === ctx) patchCard(id, { status: 'failed', err: 'session.create: ' + errMsg(e), ts: Date.now() })
       return
     }
+    if (engineCtx !== ctx) return
     sid = created && (created.session_id || created.sessionId)
     stored = created && (created.stored_session_id || created.storedSessionId)
     session = created
@@ -1055,11 +1093,12 @@ async function runCard(id) {
     // active profile's plain sessions.
     let resumed
     try {
-      resumed = await requestForOwner(owner, 'session.resume', { session_id: plan.sid, ...(plan.botProfile ? { profile: plan.botProfile } : {}) })
+      resumed = await request('session.resume', { session_id: plan.sid, ...(plan.botProfile ? { profile: plan.botProfile } : {}) })
     } catch (e) {
-      patchCard(id, { status: 'failed', err: 'session.resume: ' + errMsg(e), ts: Date.now() })
+      if (engineCtx === ctx) patchCard(id, { status: 'failed', err: 'session.resume: ' + errMsg(e), ts: Date.now() })
       return
     }
+    if (engineCtx !== ctx) return
     sid = resumed && (resumed.session_id || resumed.sessionId)
     stored = plan.stored
     session = resumed
@@ -1079,18 +1118,20 @@ async function runCard(id) {
   patchCard(id, { sid, stored, attempt, status: 'running', ts: Date.now() })
   try {
     // Journal the attempt before the gateway can accept it.
-    await writeQueue()
+    await withQueueDeadline(writeQueue, 'Saving the submission')
   } catch (e) {
+    if (engineCtx !== ctx) return
     patchCard(id, { status: 'failed', err: 'Could not save the submission: ' + errMsg(e), ts: Date.now() })
     closeOwnedSession(card(id))
     return
   }
-  if (!engineCtx) return
+  if (engineCtx !== ctx) return
 
   // Older gateways can complete a streaming turn before the submit reply arrives.
   if (!attempt.durable) legacyCompletions.set(id, { outcome: null, acceptsEvents: !session.running && !isBusy(sid) })
   const active = card(id)
-  const { receipt, error, refused } = await submitWithRetry(active)
+  const { receipt, error, refused } = await submitWithRetry(active, ctx)
+  if (engineCtx !== ctx) return
   if (error) {
     legacyCompletions.delete(id)
     await finishTurn(id, refused ? { failed: 'prompt.submit: ' + error, closeSession: true } : {
@@ -1106,7 +1147,8 @@ async function runCard(id) {
   if (receipt?.admission_id) {
     legacyCompletions.delete(id)
     patchCard(id, { attempt: { ...attempt, admissionId: receipt.admission_id }, queuedBehind: receipt.status === 'queued' })
-    try { await writeQueue() } catch { /* the regular persistence cycle retries */ }
+    try { await withQueueDeadline(writeQueue, 'Saving the receipt') } catch { /* the regular persistence cycle retries */ }
+    if (engineCtx !== ctx) return
     await finishTurn(id, await waitTurn(id, receipt))
     return
   }
@@ -1270,8 +1312,9 @@ function waitReview(id) {
 
 function closeOwnedSession(c) {
   if (!c?.attempt?.createdSession || !c.sid) return
+  const ctx = engineCtx
   setTimeout(() => {
-    requestForAttempt(c, 'session.close').catch(() => {})
+    if (engineCtx === ctx) requestForAttempt(c, 'session.close').catch(() => {})
   }, CLOSE_AFTER_DONE_MS)
 }
 
@@ -1294,7 +1337,10 @@ function play() {
     setTimeout(pump, 100)
   }
 }
-function pause() { set({ playing: false }) }
+function pause() {
+  set({ playing: false })
+  activePump?.cancelWait?.()
+}
 function addCard(text, target, targetTitle, titleOverride) {
   const t = (text || '').trim()
   if (!t) return
@@ -1396,7 +1442,8 @@ function reorderCard(fromId, targetId) {
 
 async function checkCardStatus(id) {
   const c = card(id)
-  if (c?.status !== 'needs-verification' || !(c.attempt?.admissionId || c.attempt?.durable)) return
+  const ctx = engineCtx
+  if (!ctx || c?.status !== 'needs-verification' || !(c.attempt?.admissionId || c.attempt?.durable)) return
   patchCard(id, { status: 'running', err: null })
   let receipt
   if (!c.attempt.admissionId) {
@@ -1404,8 +1451,10 @@ async function checkCardStatus(id) {
       const snapshot = await requestForAttempt(c, 'session.resume', { omit_messages: true })
       receipt = snapshot.pending?.find((pending) => pending.input_id === c.attempt.submissionId)
     } catch (e) {
-      return finishTurn(id, { unverified: errMsg(e) })
+      if (engineCtx === ctx) return finishTurn(id, { unverified: errMsg(e) })
+      return
     }
+    if (engineCtx !== ctx) return
     if (!receipt?.admission_id) {
       return finishTurn(id, { unverified: 'Hermes found no pending receipt for this submission. Check the target session history.' })
     }
@@ -1416,9 +1465,11 @@ async function checkCardStatus(id) {
 
 // ── hydration (restart-safe) ────────────────────────────────────────────────
 async function hydrate() {
-  if (state.hydrated) return
+  const ctx = engineCtx
+  if (!ctx || state.hydrated) return
   try {
-    const s = await engineCtx.storage.get(STORE_KEY)
+    const s = await withQueueDeadline(() => ctx.storage.get(STORE_KEY), 'Loading the queue')
+    if (engineCtx !== ctx) return
     if (s && Array.isArray(s.cards)) {
       let requeued = 0
       const cards = s.cards.map((c) => {
@@ -1446,7 +1497,11 @@ async function hydrate() {
       set({ hydrated: true })
     }
   } catch {
-    set({ hydrated: true })
+    // Do not overwrite the saved queue after a failed read.
+    if (engineCtx === ctx) {
+      state = { ...state, hydrated: true }
+      emit()
+    }
   }
 }
 
@@ -1469,6 +1524,9 @@ function ensureWired() {
   })
 }
 function teardownWired() {
+  const slot = activePump
+  activePump = null
+  slot?.cancelWait?.()
   if (eventOff) { try { eventOff() } catch { /* */ } eventOff = null }
   turnTimers.forEach((wait) => wait.finish(null))
   reviewTimers.forEach((wait) => wait.finish(false))
@@ -2242,7 +2300,7 @@ function Board({ page = false }) {
   const needsVerification = tabCards.queue.some((c) => c.status === 'needs-verification')
   const status = needsVerification ? 'Check the card marked Needs verification before starting the queue.'
     : q.playing && q.modelBusy
-    ? (q.modelBusyReason === 'compaction' ? 'Waiting for compaction' : 'Waiting for model')
+    ? MODEL_WAIT_LABEL[q.modelBusyReason]
     : q.resumeHint ? 'Queue restored. Press Start queue to resume.' : ''
 
   return jsxs('section', {
@@ -2424,7 +2482,7 @@ function Chip() {
     label = 'queue · needs verification'
     color = 'var(--ui-text-secondary)'
   } else if (q.playing && q.modelBusy) {
-    label = q.modelBusyReason === 'compaction' ? 'queue · waiting for compaction' : 'queue · waiting for model'
+    label = 'queue · ' + MODEL_WAIT_LABEL[q.modelBusyReason].toLowerCase()
     color = 'var(--ui-accent)'
   } else if (q.playing) {
     label = `queue · ${active || 0} active, ${queued} next`
@@ -2444,7 +2502,9 @@ function Chip() {
   return jsxs(Tip, {
     label: unverified ? 'Open Prompt Queue to check the unresolved turn before continuing.'
       : q.playing && q.modelBusy
-      ? (q.modelBusyReason === 'compaction'
+      ? (q.modelBusyReason === 'gateway'
+        ? 'Hermes did not answer the availability check. Prompt Queue will check again before sending the next prompt.'
+        : q.modelBusyReason === 'compaction'
         ? 'Context compression is holding the model slot (a session is summarizing its own middle — ~4–8 min on this box). The queue holds the next prompt until it commits — plus any background review.'
         : 'A session is still using the model (your follow-ups, other surfaces, or a card\'s sub-agents). The queue holds the next prompt until it — and any background review — is fully done.')
       : q.playing
@@ -2536,7 +2596,7 @@ export default {
     // not run against default settings (ask) when the user has 'auto' saved.
     await loadSettings()
     ensureWired()
-    hydrate()
+    await hydrate()
 
     let styleEl = null
     try {
@@ -2597,10 +2657,18 @@ export default {
     })
 
     ctx.onDispose(() => {
-      teardownWired()
+      if (engineCtx === ctx) {
+        if (persistTimer) {
+          clearTimeout(persistTimer)
+          persistTimer = null
+          if (state.hydrated) void writeQueue().catch(() => {})
+        }
+        engineCtx = null
+        teardownWired()
+        state = { ...state, hydrated: false, playing: false, modelBusy: false, modelBusyReason: null }
+      }
       if (paneDispose) paneDispose()
       if (styleEl && styleEl.remove) styleEl.remove()
-      if (engineCtx === ctx) engineCtx = null
     })
   },
 }

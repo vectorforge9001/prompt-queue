@@ -130,6 +130,11 @@ reuses it for a connection retry. The gateway's receipt identifies the exact
 turn across queueing, execution, and reconnects. After a successful turn, the
 card waits for the background review separately.
 
+Gateway calls and log reads used by the queue have a 15-second response
+deadline. The queue keeps checking if it cannot verify that the model is
+free. **Pause queue** stops that availability check immediately. **Start
+queue** checks again before sending the next prompt.
+
 For older gateways, a directly started turn can finish on its completion
 event. If the outcome is uncertain, the queue holds on **Needs verification**.
 Open the session to check the outcome. Use **Check turn status** when the card

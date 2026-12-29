@@ -114,7 +114,7 @@ assert.equal(typeof t.refreshSessionList, 'function', '__test.refreshSessionList
 const stored = new Map()
 let dispose = () => {}
 let contributions = []
-await plugin.register({
+const registerTestPlugin = () => plugin.register({
   storage: {
     get: (k) => Promise.resolve(stored.has(k) ? stored.get(k) : null),
     set: (k, v) => { stored.set(k, v); return Promise.resolve() },
@@ -122,6 +122,7 @@ await plugin.register({
   register: (c) => { contributions.push(c); return () => {} },
   onDispose: (cb) => { dispose = cb },
 })
+await registerTestPlugin()
 await new Promise((r) => setTimeout(r, 100)) // let wiring settle
 
 const pane = contributions.find((c) => c.area === 'panes')
@@ -212,8 +213,8 @@ assert.ok(st.resumeHint && st.resumeHint.n === 1, 'resume hint visible with inca
 
 // ── 5. scheduling: work arriving after a started queue has gone idle (#3) ──
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-async function waitFor(predicate, message) {
-  const deadline = Date.now() + 8000
+async function waitFor(predicate, message, timeout = 8000) {
+  const deadline = Date.now() + timeout
   while (Date.now() < deadline) {
     if (predicate()) return
     await sleep(20)
@@ -385,6 +386,146 @@ t.addCard('Queued follow-up without a receipt', 'legacy-new')
 await t.runCard(t.getState().cards[0].id)
 assert.equal(t.getState().cards[0].status, 'needs-verification', 'an unidentifiable legacy follow-up never becomes a false failure')
 
+// ── 7. a gateway call that never replies can wedge the slot after Pause/Start (#3) ──
+await restorePausedQueue([])
+let gateReads = 0
+let replyToStalledRead
+let recoveredCreates = 0
+host.request = async (method, params) => {
+  if (method === 'session.active_list' && ++gateReads === 3) {
+    // The final read before launch has no other polling loop to release it.
+    return new Promise(resolve => { replyToStalledRead = resolve })
+  }
+  if (method === 'session.create') {
+    recoveredCreates++
+    return {}
+  }
+  return baseRequest(method, params)
+}
+t.play()
+t.addCard('Dispatch after a stuck gateway read')
+await waitFor(() => replyToStalledRead, 'the last model check is waiting on a stalled gateway')
+assert.equal(t.getState().cards[0].status, 'queued')
+t.pause()
+t.play()
+await waitFor(() => recoveredCreates === 1, 'Pause/Start recovers dispatch while the old gateway call is still pending')
+replyToStalledRead({ sessions: [] })
+await sleep(300)
+assert.equal(recoveredCreates, 1, 'a late gateway reply cannot dispatch the old card again')
+
+// Missing log replies hold the model gate visibly, then retry automatically.
+t.pause()
+await restorePausedQueue([])
+const baseLogs = host.logs
+const noReply = new Promise(() => {})
+let compactionReads = 0
+let createsAfterLogTimeout = 0
+host.logs = (params) => {
+  if (params.search === 'bg-review') return noReply
+  if (params.search === 'context compression' && ++compactionReads === 1) return noReply
+  return baseLogs(params)
+}
+host.request = (method, params) => {
+  if (method === 'session.create') {
+    createsAfterLogTimeout++
+    return {}
+  }
+  return baseRequest(method, params)
+}
+t.addCard('Dispatch after logs recover')
+t.play()
+const stalledReview = t.reviewCleared()
+await waitFor(() => t.getState().modelBusyReason === 'gateway', 'a log deadline makes the hold visible', 18000)
+assert.equal(compactionReads, 1, 'the queue does not stack compaction polls behind a stalled one')
+assert.equal(createsAfterLogTimeout, 0, 'unavailable model checks never authorize a submission')
+assert.equal(await stalledReview, 'error', 'an unanswered review log call reaches the normal review-error path')
+await waitFor(() => t.getState().cards[0].status === 'failed', 'dispatch resumes after two healthy checks', 11000)
+assert.equal(createsAfterLogTimeout, 1)
+host.logs = baseLogs
+
+// Plugin disposal releases the old check. Re-registration restores queued work.
+t.pause()
+await restorePausedQueue([])
+let replyAfterReload
+let reloadCreates = 0
+host.request = (method, params) => {
+  if (method === 'session.active_list' && !replyAfterReload) {
+    return new Promise(resolve => { replyAfterReload = resolve })
+  }
+  if (method === 'session.create') {
+    reloadCreates++
+    return {}
+  }
+  return baseRequest(method, params)
+}
+t.addCard('Dispatch after plugin reload')
+t.play()
+await waitFor(() => replyAfterReload, 'an availability check is pending before disposal')
 dispose()
-console.log('Prompt Queue smoke test passed (UI contributions, gates, session targets, hydration, scheduling, turn receipts)')
+await registerTestPlugin()
+await waitFor(() => t.getState().hydrated, 'the re-registered plugin loads the queue')
+assert.equal(t.getState().playing, false)
+assert.equal(t.getState().cards[0].status, 'queued')
+t.play()
+await waitFor(() => t.getState().cards[0].status === 'failed', 'the new runner can dispatch after disposal')
+replyAfterReload({ sessions: [] })
+await sleep(300)
+assert.equal(reloadCreates, 1, 'the disposed runner cannot dispatch when its read finally returns')
+
+// Re-registration can also recover an admitted turn without resending it.
+t.pause()
+let oldReceiptReply
+let reloadSends = 0
+host.request = (method, params) => {
+  if (method === 'prompt.receipt') {
+    if (!oldReceiptReply) return new Promise(resolve => { oldReceiptReply = resolve })
+    return { ...receipt, status: 'terminal', outcome: 'completed' }
+  }
+  if (method === 'prompt.submit') reloadSends++
+  return baseRequest(method, params)
+}
+await restorePausedQueue([{ id: 'reload-turn', sid: localSessionId, attempt: savedAttempt,
+  text: 'Recover a turn in flight', title: 'Recover a turn in flight', status: 'running', ts: 1 }])
+await waitFor(() => oldReceiptReply, 'a receipt read is pending before disposal')
+dispose()
+await registerTestPlugin()
+await waitFor(() => t.getState().cards[0].status === 'review-wait', 'the new runner verifies the saved admission')
+oldReceiptReply({ ...receipt, status: 'terminal', outcome: 'failed' })
+await sleep(0)
+assert.equal(t.getState().cards[0].status, 'review-wait', 'a disposed receipt read cannot overwrite the verified outcome')
+assert.equal(reloadSends, 0, 'the restored runner checks the receipt without sending again')
+t.forceDoneCard('reload-turn')
+
+// A dead submit acknowledgement is different from a dead availability read.
+// Pause/Start must preserve that attempt and hold subsequent cards.
+t.pause()
+await restorePausedQueue([])
+let lateSubmit
+let legacySends = 0
+host.request = (method, params) => {
+  if (method === 'session.create') return { session_id: 'submit-timeout', stored_session_id: 'submit-timeout' }
+  if (method === 'prompt.submit') {
+    legacySends++
+    return new Promise(resolve => { lateSubmit = resolve })
+  }
+  return baseRequest(method, params)
+}
+t.addCard('Prompt with missing acknowledgement')
+t.addCard('Wait behind the unresolved prompt')
+t.play()
+await waitFor(() => lateSubmit, 'the gateway receives a legacy submission')
+t.pause()
+t.play()
+await waitFor(() => t.getState().cards[0].status === 'needs-verification',
+  'a submit deadline leaves the admitted status uncertain', 18000)
+assert.equal(t.getState().cards[1].status, 'queued')
+assert.match(t.getState().cards[0].err, /prompt\.submit timed out/)
+lateSubmit({ status: 'streaming' })
+t.play()
+await sleep(300)
+assert.equal(t.getState().playing, false)
+assert.equal(legacySends, 1, 'Pause/Start and a late submit response never resend an uncertain legacy turn')
+
+dispose()
+console.log('Prompt Queue smoke test passed (UI contributions, gates, session targets, hydration, scheduling, turn receipts, lockup recovery)')
 process.exit(0)
